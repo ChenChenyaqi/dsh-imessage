@@ -9,13 +9,12 @@
 //
 // 双路径（PLAN 定案）：
 // - sendText：AI 拟人路径，humanize 编排分段后逐段调用，原样发送；
-// - sendSystem：系统路径，无延迟一次发出，自动加 [dsh] 前缀
-//   （与 normalize 的回环过滤共用同一常量，单一事实来源）。
+// - sendSystem：系统路径，无延迟一次发出，不加前缀（M8 分叉③定案 ε，
+//   2026-11-26 推翻 M3 前缀定案；回环主防线是 from-me，normalize 的
+//   bot-prefix 过滤保留为防御深度）。
 
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-
-import { DSH_PREFIX } from './normalize';
 
 const execFileAsync = promisify(execFile);
 
@@ -111,7 +110,7 @@ export const nodeSenderDeps: SenderDeps = {
 export interface ImessageSender {
   /** AI 拟人路径：原样发送（分段/延迟由 humanize 编排）。 */
   sendText(address: string, text: string): Promise<void>;
-  /** 系统路径：加 [dsh] 前缀一次发出。 */
+  /** 系统路径：无延迟一次发出，不加前缀（M8 ε）。 */
   sendSystem(address: string, text: string): Promise<void>;
   /** 附件发送：osascript send POSIX file（暂存文件路径，M6.2）。 */
   sendFile(address: string, path: string): Promise<void>;
@@ -163,7 +162,7 @@ export function makeSender(deps: SenderDeps = nodeSenderDeps): ImessageSender {
   };
   return {
     sendText: (address, text) => dispatch(address, text),
-    sendSystem: (address, text) => dispatch(address, `${DSH_PREFIX} ${text}`),
+    sendSystem: (address, text) => dispatch(address, text),
     async sendFile(address, path) {
       assertAddress(address);
       assertFilePath(path);

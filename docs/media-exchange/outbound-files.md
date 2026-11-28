@@ -89,7 +89,7 @@ ask 流 ──▶ 文本回复（humanize 分段，现路径零改动）
 | `imessage/outbound.ts`（新） | `stageOutboundFile(bytes, name, deps)`（tmpdir + 0600 + 前缀命名）与 `sweepStaleOutbound(deps)`（前缀 + mtime > 1h，失败 cosmetic）；fs deps 全注入，CI 可测 |
 | `router/artifacts.ts`（新） | `ArtifactCollector`：`open(sessionId)` / `push(sessionId, artifact)` / `take(sessionId)`——每轮 ask 开/收，防跨轮泄漏；core 纯内存 |
 | `router/pipeline.ts` | deps 增 `collector`（可选，缺省 = 无发文件能力）；processAccepted：ask 前 `open`，reply-sent 后 `take` 逐个 `sendFile`；失败旁支 + 通知文本；`message-done` 前收尾 |
-| `types/i18n.ts` | 失败通知词条（含 `{name}` 占位）；`[dsh] ` 前缀 system 路径（错误告知本就 system 语义） |
+| `types/i18n.ts` | 失败通知词条（含 `{name}` 占位）；system 路径（M6.2 时带 `[dsh] ` 前缀，M8 起去除；错误告知本就 system 语义） |
 
 ### host
 

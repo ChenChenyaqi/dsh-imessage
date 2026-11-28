@@ -22,4 +22,4 @@
 
 ## 进行中
 
-（无）
+- [commands/](./commands/plan.md) — M8 命令：`/new` `/stop` `/help` `/compact` `/status`（不进 AI、回执不延时不分段）；设计定稿待实施——管线并发化（`/stop` 前提）+ 去 `[dsh]` 前缀

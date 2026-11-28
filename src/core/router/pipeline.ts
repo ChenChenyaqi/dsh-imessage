@@ -320,7 +320,7 @@ export async function runPipeline(
             name: artifact.fileName,
             code: err instanceof SendError ? err.kind : 'unknown',
           });
-          // 分叉 4 定案：告知对方才能补救；系统路径（[dsh] 前缀 instant）。
+          // 分叉 4 定案：告知对方才能补救；系统路径（instant，无前缀，M8 ε）。
           // 通知自身失败不翻案（at-most-once）；权限错误上抛停通道。
           try {
             await sender.sendSystem(key, deps.fileFailedNotice(artifact.fileName));

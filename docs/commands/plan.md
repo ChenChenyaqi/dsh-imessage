@@ -1,0 +1,258 @@
+# M8 · 命令（commands）
+
+> 状态：**设计定稿，待实施**（2026-11-26）。命令集、回执纪律、分叉①α
+> （管线并发化）、分叉③ε（去 `[dsh]` 前缀）均已由维护者定案。
+> 目标：让手机上的人不碰桌面也能「重开、叫停、看状态」。
+
+## 定案（维护者，2026-11-26）
+
+- 命令集五条：`/new` `/stop` `/help` `/compact` `/status`
+- 不区分管理员与非管理员；**不放任何改全局配置的命令**（`/preset` `/model`
+  一类明确不做——白名单里任一号码都能改所有人的设置）
+- 命令消息不进 AI；回执**不延时、不分段**（单条气泡即时发出）
+- `/status` 只报三样：通道是否正常、当前模型、当前人设
+
+## 场景
+
+主人本人在手机上通过 iMessage 私聊桌面 DSH 上的 AI。桌面上能做的事
+（归档会话、压缩上下文、看状态）在手机上做不了或很麻烦。
+
+| 命令 | 场景 | 本仓现状 |
+| --- | --- | --- |
+| `/new` | 聊歪了 / 上下文太长变笨，想重开。现在只能去桌面归档会话触发自动换绑 | router 有 `rebind-archived` 路径但无主动入口 |
+| `/stop` | 问了个大问题，AI 在跑工具/长思考，改主意了 | `port.ask` 已带 `signal`，但管线结构上不可达（见源码事实） |
+| `/help` | 不知道能发什么 | 纯文案 |
+| `/compact` | 会话还想要，但太长 | 宿主有 `compaction` seam，本仓未接 |
+| `/status` | 「怎么不回我？」看通道/模型/人设 | `channel.status()` / `currentSelection()` / `live.agentPreset` 现成 |
+
+## 源码事实（2026-11-26 本地仓探针）
+
+### 本仓现状
+
+- **零命令**。`src/` 无任何 slash 解析；i18n 里 M3 预埋的
+  `common.unknownCommand` 从未被引用。现在发 `/help` 原样进 AI，模型猜着答。
+- **管线严格串行**（`pipeline.ts` 主循环 `fetch → for rows → await
+  processAccepted → sleep`）：一条消息的 ask + 分段发送全程阻塞轮询。
+  后到的 `/stop` 要等在途消息整个走完才会被拉到——**结构上不可能打断**。
+  真机实证：ask-done 到 reply-sent 间隔 5.5s（三段打字延迟）期间轮询静止。
+- ask 抛错一律视为「零副作用的 pre-ask 失败」→ `unmarkSeen` + cursor 不动
+  + 下轮重拉重试（`MAX_ASK_RETRIES=3`）。被叫停的消息若只是 abort，
+  **会被重问一遍**。
+- `sendSystem`：无延迟单条，自动加 `[dsh] ` 前缀。normalize 的
+  `bot-prefix` 过滤是回环防御第二层；第一层是 `from-me`（本机发出
+  → `isFromMe=1` 必滤）。
+- `session-router.route()`：健康复用 / 懒验证 → `rebind-archived` /
+  `rebind-missing` 自动换绑并落盘；`onSessionCreated` 钩子在每次新绑定时
+  触发（M7 称呼段随之发布）。无「主动换绑」入口。
+- dsh-port 的 abort 路径已实现：`agent.cancel({kind:'user'})`，宿主
+  `turn/end` 永远追加（超时路径同款，源码事实）。
+
+### DSH 宿主（deepseek-harness，本地仓）
+
+- **压缩**：`ctx.compaction.compactNow(agent, signal, sourceCommandId?)`
+  → `Promise<CompactionResult | null>`；可抛 `ManualCompactionError`，
+  `code ∈ busy | cancelled | changed | summary | commit | persistence`。
+  `null` = 无可压缩内容；结果含 `shadowedSeqs` / `shadowedTokenCount` /
+  `startSeq..endSeq`。默认组合常驻（`bundle/base`、`bundle/web-app` 均依赖
+  compaction 与 command-compact）；官方 `/compact` 命令就是
+  `packages/compaction/command-compact` 调用这一 seam。
+- **归档**：`workspaceRegistry.archiveSession(sessionId, { stopActivity? })`。
+  活动中的会话默认拒绝归档；`stopActivity: true` 先写归档再请求停工。
+  `WorkspaceUnknownSessionError` = 会话确定不存在（可容忍）。
+- 取消：`agent.cancel({kind:'user'})`（同上）。
+
+### dsh-im 先例（command-catalog.mjs，24 条）
+
+多 workspace bot 形态的产物——`/workspace*` `/session*` `/models` `/companion`
+等不搬。可借鉴三条：回执单次发出（47def401）；命令不计入 companion
+静默钟（0e8b2969，M9 时再对齐）；命令回执不进 AI。其 `/new` 只清绑定
+不归档旧会话（侧栏累积），其 `/compact` 走旧 seam `session.executeCommand`。
+
+## 分叉（已定案）
+
+### 分叉① `/stop` 与管线并发化 → **定案：α 管线并发化（2026-11-26）**
+
+串行管线下 `/stop` 不可达，要支持就必须改结构。定案 α：`/stop` 是五条
+命令里唯一「晚到就没意义」的，延后等于放弃；状态机变简与 M9 的非阻塞
+需求是顺带收益。原方案对比存档：
+
+| 方案 | 做法 | 取舍 |
+| --- | --- | --- |
+| **α 管线并发化（推荐）** | 轮询循环不再 await 处理：gate → claim（markSeen + **cursor 即推进**）→ 经 per-key 锁（`makeKeyedLock` 已有）交给后台任务，循环继续拉。`/stop` `/help` `/status` 在循环内联即时处理；`/new` `/compact` 走 per-key 锁（与该会话在途工作串行）。ask 重试移入任务内（进程内 ≤3 次，间隔 intervalMs） | ✅ `/stop` 可达；✅ 状态机反而变简——claim 即 cursor 终态，重拉窗口、`already-seen` 补推进路径、`persist(cursor, unmark)` 全部消失；✅ 顺带消除多号码 head-of-line blocking（A 的长回答不再卡住 B）；✅ M9 主动关怀同样需要非阻塞循环。❌ 崩溃于重试间隙由「重拉」变「吞」（与 M3「防重复 > 防丢」一致，窗口略扩）；❌ `pipeline.test` 的串行时序假设要重写——**M8 最大成本项** |
+| γ `/stop` 延后 | M8 先在串行管线上落 `/new` `/help` `/compact` `/status`（均可在消息间内联执行），并发化另立专项 | ✅ 改动面小、先交付；❌ `/stop` 无限期延后；❌ `/compact` 的 LLM 摘要会阻塞轮询 10–30s（单用户可忍，多号码不佳） |
+| β 仅打断分段发送 | 串行不动，`/stop` 只在打字延迟窗口生效 | 价值过低，不取 |
+
+**α 终态状态机**（Step B 按此实现与评审）：
+
+```
+loop（轮询，永不 await 消息处理）:
+  rows = fetch(cursor)                    cursor = 已 claim 的最大 rowId
+  for row in normalize(rows):
+    skipped              → cursor 搭车推进
+    gate already-seen    → cursor 推进   从「崩溃恢复主路径」降为防御深度
+    gate not-allowlisted → cursor 推进，不 mark
+    命令？（parse 命中且无附件）
+      inline（/stop /help /status）→ 即时执行 + 回执，cursor 推进
+      locked（/new /compact）      → 同普通消息进任务（见下）
+    claim = persist(rowId, markSeen)      ← 一次落盘，cursor 与 seenIds 同步
+    enqueue(key, () => task(msg))         per-key 锁 FIFO，异 key 并行
+
+task(msg):
+  inflight.set(key, { controller, phase: 'ask' })
+  for attempt in 1..MAX_ASK_RETRIES:
+    try   ask(AbortSignal.any([channel, controller.signal])) → break
+    catch 权限错误（send/notice 抛 -1743）→ log permission-stopped，
+                                              deps.requestStop()；return
+          controller 被用户 abort → log message-cancelled；return  不重试不告知
+          channel abort              → 静默收尾；return
+          attempt < max → sleep(intervalMs, channelSignal) 后重试
+          否则            → log retry-exhausted + sendSystem(replyUnavailable)；return
+  inflight.phase = 'send'；sendHumanized(…, channelSignal)（失败 = 吞）
+  交付附件（不变）；log message-done
+  finally inflight.delete(key)
+  任务顶层兜底 catch：未预期异常 → log message-failed，吞，绝不冒泡到循环
+
+channel stop:
+  controller.abort() → 循环退出 → await 全部在途任务 settle → 返回 RunResult
+  （stop() 的「abort → 等收尾 → 关库」顺序依赖这一步）
+```
+
+相对现状消失的东西：重拉窗口（claim 时 cursor 不动）、`persist(cursor,
+unmarkSeen)` 路径、`already-seen` 的「终态恢复」语义、跨轮 `retryCounts`
+map、重试时「中断本批」的 `break`。不变量不变：claim 先于任何副作用；
+send 失败不重试不重发；权限被收回即停机。
+
+### 分叉② 命令识别 → 定案建议
+
+- `^/([a-z]+)(\s.*)?$`，trim 后**大小写不敏感**——iOS 键盘会自动把首字母
+  大写，用户实际发出的是 `/New`。
+- 仅纯文本：带附件的消息即使文本命中也不拦截，照常进 AI（dsh-im 同款）。
+- 未命中命令表的 `/xyz` → 回执 `common.unknownCommand`，同样不进 AI
+  （M3 预埋键终于启用）。`/path/to` 这类多斜杠不匹配，照常进 AI。
+- gate 先于命令：非白名单发 `/new` 无反应；命令同样走 claim（at-most-once）。
+- 回执发送失败（automation 权限被收回）→ 同 `permission-stopped` 纪律。
+
+### 分叉③ 系统消息 `[dsh] ` 前缀 → **定案：ε 全部去除（2026-11-26）**
+
+| 方案 | 取舍 |
+| --- | --- |
+| δ 仅命令回执去前缀 | 改动最小；但命令回执与现有三条系统通知（归档换绑/重试耗尽/文件失败）两套风格并存 |
+| **ε 全部去前缀（推荐）** | 手机上 `[dsh] 已停止` 像调试输出；dsh-im 已移除（642ad21b）。回环防护第一层是 `from-me`，`bot-prefix` 过滤保留为第二层不受影响。代价 = 推翻 M3 定案，三条现有通知行为变化（改对应测试 + M3 plan 一句话） |
+
+## 架构落点（终态）
+
+```
+src/core/commands/
+  parse.ts      parseCommand(text) → { name, args } | null   纯函数
+  catalog.ts    命令表：name / 处理方式 inline|locked / help 行 i18n 键
+  dispatch.ts   ParsedCommand → CommandPlan
+src/core/router/pipeline.ts       并发化 + 命令分发 + inflight 登记
+src/core/router/session-router.ts rebind(key)：归档旧 → createSession → 落盘 → onSessionCreated
+src/core/types/dsh.ts             DshPort 可选扩展：archiveSession? / compact?
+src/core/imessage/sender.ts       sendSystem 去 [dsh] 前缀（系统通知与命令回执共用；方法名不改）
+src/core/i18n/index.ts            command.* 键（zh/en 对齐）
+src/host/dsh-port.ts              compact（compaction 服务可选探测）、archiveSession
+src/host/channel.ts               装配：/status 快照（运行时长 / 处理数 / 模型 / 人设）
+```
+
+逐命令语义：
+
+- `/help`（inline）：按 catalog 渲染，一行一条。
+- `/status`（inline）：恰三行——通道（运行时长 + 已处理条数，作为「正常」的
+  证据；回执能到本身即通道活着）、模型（`agentDefaultModel.currentSelection()`）、
+  人设（显示名优先，拿不到回退 id）。
+- `/stop`（inline）：查 `inflight.get(key)`，三态回执——`phase:'ask'` → abort
+  +「已停止」；`phase:'send'` →「回复已经在发了」（不动）；无在途 →「没有在跑
+  的任务」。**只中断 ask 阶段**：回复一旦开始
+  分段发送就发完，不产生半截回复。实现：ask 收
+  `AbortSignal.any([channelSignal, msgSignal])`，`sendHumanized` 仍只收
+  channelSignal（通道级 stop 覆盖全程不变）。被中断的任务以取消原因区分
+  （`msgSignal.reason` 为专用标记类）→ 终态 `cancelled`：保持 claim、不重试、
+  不发「稍后再问」。
+- `/new`（locked）：归档旧会话（`stopActivity: true`，`WorkspaceUnknownSessionError`
+  容忍）→ 新建 → 落盘 → 回执。`onSessionCreated` 自然触发 M7 称呼段发布到
+  新会话。走锁 = 等在途回答发完再换绑；用户若想立刻换，先 `/stop` 再 `/new`。
+- `/compact`（locked）：`acquireAgent`（冷会话 `agents.get` 为空则 `resume`）
+  → `compactNow`。结果映射：`null` → 「没有可压缩的内容」；`busy` →
+  「正忙，稍后」；其余 code → 「压缩失败」。成功回执带压缩条数与 token 数。
+  宿主无 `compaction` 服务 → 「当前宿主不支持压缩」（M6/M7 可选服务降级纪律）。
+
+回执文案（zh；i18n 键 `command.*`，未知名复用 `common.unknownCommand`）：
+
+```
+/new      开一个新会话
+/stop     停止当前回答
+/compact  压缩当前会话的上下文
+/status   查看通道、模型和人设
+/help     显示这份帮助
+```
+
+- `/status`：`通道：正常（{since} 启动，已处理 {n} 条）` / `模型：{model}` /
+  `人设：{preset}`——`since` 取本地时钟 `HH:mm`，不做时长换算
+- `/stop`：已停止 / 回复已经在发了 / 没有在跑的任务
+- `/new`：已开启新会话（旧会话已归档）/ 开新会话失败，稍后再试
+- `/compact`：已压缩 {seqs} 条较早消息（约 {tokens} tokens）/ 没有可压缩的
+  内容 / 正忙，稍后再试 / 压缩失败，稍后再试 / 当前宿主不支持压缩
+
+日志（成功路径也打点，正文永不入日志）：
+
+- `command.received {name, key}`（不记 args）、`command.done {name, ms}`
+- `pipeline.message-cancelled {guid, key, phase:'ask'}`
+- `router.session-archived {sessionId}`；既有 `router.session-created` 增
+  `reason: 'rebind-command'`
+- `command.compact-done {shadowedSeqs, shadowedTokens}` /
+  `command.compact-failed {code}`
+
+## 分步交付
+
+- **Step A 纯逻辑**（零宿主）：parse / catalog / dispatch + i18n + `sendSystem`
+  去前缀（含 docs/ 内 `[dsh]` 定案句反向更新）+ 单测；`pnpm check` 绿即可停。
+  实施清单见 [step-a.md](./step-a.md)。
+- **Step B 管线并发化**：按 α 终态状态机重构 + at-most-once 不变量测试迁移 +
+  `/stop` `/help` `/status` 内联 + channel 装配。
+- **Step C `/new` `/compact`**：`router.rebind` + `port.archiveSession` /
+  `port.compact` + 宿主探针（见下）+ 回执。
+- **Step D 文档**：README 命令段（用户可见）、AGENTS 事件表与排查表、
+  PLAN / README 索引；真机验收。
+
+## 探针清单（实施前/中，真机）
+
+- P1 `ctx.compaction` 在用户实际 DSH 构建中可达；冷会话上 `compactNow` 是否
+  必须先 `acquireAgent`；`ManualCompactAgentContext` 的 options 形状。
+- P2 `archiveSession(id, {stopActivity:true})` 对刚 ask 完的会话是否即成功。
+- P3 `currentSelection()` 字段名（provider / model / reasoning）用于 `/status`。
+- P4 preset 显示名：`agentPresets.resolve(id)` 是否带 label。
+- P5 `/stop` 后 DSH 侧 turn 确实中止、不再烧 token（超时路径已证 cancel 生效，
+  复用验证即可）。
+
+## 验收标准（真机）
+
+1. `/Help`（大写 H）→ 单条即时回执列出五条命令；无打字延迟、不分段
+2. `/status` → 恰三行：通道（运行时长 / 处理数）、模型、人设
+3. 发长问题后立刻发 `/stop` → 收到「已停止」；日志 `message-cancelled`，
+   **无后续 `ask-start`**（不被重问）；DSH 侧 turn 中止
+4. `/new` → 旧会话进 DSH 归档区；`router.session-created reason:'rebind-command'`
+   + `peer.published` 到新会话
+5. `/compact`：长会话 → 回执含条数与 token；新会话 → 「没有可压缩的内容」；
+   在途回答时发 → 「正忙」
+6. `/xyz` → 「不认识的命令」；DSH 会话日志无该条 user 消息
+7. 非白名单号码发 `/new` → 无反应
+8. 多号码：A 的长回答期间 B 的消息与 `/status` 不被阻塞（分叉①α 附带收益）
+
+## 明确不做
+
+- `/preset` `/model(s)` `/reasoning`：改全局配置（定案）
+- `/workspace*` `/session*` `/conv`：多 workspace bot 形态产物
+- `/companion`：归 M9 主动关怀
+- `/clear`：与 `/new` 重叠；`/batch` `/steer` `/history` `/version`：低频，
+  有真实需求再议
+- 多实例互斥（pid 锁）：环境问题，见下
+
+## 顺带发现（环境，非 M8 范围）
+
+探针期间在真机日志看到 ask 在途时出现第二次 `pipeline.fetch`（同 row 被
+`already-seen` 跳过）。插件自身启停跨天配平（3 started / 3 stopped），管线
+代码又是严格串行——这次 fetch 只能来自**另一个读同一 `chat.db` 的进程**：
+机器上存在 11-12、11-16 启动的两个 DSH 实例（PID 59674、26053）至今存活。
+at-most-once 是进程内语义，多实例共享 `chat.db` 理论上可双回。建议确认后
+清理；是否加 pid 锁文件作启动护栏，另议。

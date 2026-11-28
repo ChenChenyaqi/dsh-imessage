@@ -31,7 +31,8 @@ import { normalizePhone } from '../types/phone';
 export const ATTACHMENT_PLACEHOLDER = '[attachment: image, not yet supported]';
 export const UNDECODABLE_PLACEHOLDER = '[undecodable message]';
 
-/** 本插件系统消息前缀（sender 层 system 路径同款），回环防御。 */
+/** 本插件系统消息历史前缀。M8 起自发消息不再带前缀（分叉③ ε），
+ *  此常量仅供回环过滤拦历史/外来带前缀消息（防御深度，主防线 from-me）。 */
 export const DSH_PREFIX = '[dsh]';
 
 /** Mac 绝对时间（2001 epoch）与 Unix epoch 的毫秒差。 */
@@ -43,7 +44,7 @@ const MAC_EPOCH_OFFSET_MS = 978_307_200_000;
 
 export type SkipReason =
   | 'from-me' // 本机发出（SQL 已滤，防御性再滤——fetchBatch 变更时兜底）
-  | 'bot-prefix' // [dsh] 系统消息回环（防御深度）
+  | 'bot-prefix' // 历史/外来带 [dsh] 前缀的消息（防御深度，主防线 from-me）
   | 'group-chat' // 群聊（MVP 只做单聊）
   | 'no-handle' // 无对方账号（系统事件等）
   | 'invalid-handle' // handle 归一化失败（裸号/超界垃圾号，默认拒绝）

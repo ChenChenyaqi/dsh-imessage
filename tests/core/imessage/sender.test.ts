@@ -94,11 +94,12 @@ describe('makeSender · dispatch', () => {
     expect(captured.sources[0]).toContain('send "普通回复"');
   });
 
-  it('sends system messages with the [dsh] prefix', async () => {
+  it('sends system messages as-is without a prefix', async () => {
     const captured: Captured = { sources: [] };
     const sender = makeSender(makeDeps(captured));
-    await sender.sendSystem('+8613800000000', '会话已归档');
-    expect(captured.sources[0]).toContain('send "[dsh] 会话已归档"');
+    await sender.sendSystem('+8613800000000', '已停止');
+    expect(captured.sources[0]).toContain('send "已停止"');
+    expect(captured.sources[0]).not.toContain('[dsh]');
   });
 
   it('rejects empty or whitespace-only text', async () => {

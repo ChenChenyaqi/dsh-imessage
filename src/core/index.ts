@@ -11,5 +11,8 @@ export * from './router/gate';
 export * from './router/artifacts';
 export * from './router/pipeline';
 export * from './router/session-router';
+export * from './commands/parse';
+export * from './commands/catalog';
+export * from './commands/dispatch';
 export * from './identity/peer-note';
 export * from './identity/peer-registry';
