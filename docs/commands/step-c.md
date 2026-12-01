@@ -2,8 +2,8 @@
 
 > 状态：**已实施**（2026-11-28）。对应 `plan.md` 分步交付 Step C：`router.rebind`
 > + `port.archiveSession` / `port.compactSession` + 宿主源码事实 + 回执。
-> 完成后五条命令全部落地；剩余 Step D（README 命令段、AGENTS 排查表、真机
-> 验收 8 条、探针 P5）。
+> 完成后五条命令全部落地。**Step D 亦已完成**（2026-12-01，真机验收通过；
+> 验收记录与两个真机缺陷的修复见 `plan.md` 「验收记录」）。
 
 ## 宿主源码事实（本地仓 `deepseek-harness` @ `841f76d3c5`，回答 P1 / P2 / P4）
 
@@ -64,7 +64,21 @@
 compaction 服务（结果 / 失败 code / 在途挂起）、`setPresetName`；fake port 增
 `failNextArchive` / `queueCompact`。
 
-## 边界与待办
+## 真机修正（2026-12-01，Step D 验收期间）
+
+两个缺陷都是本步接口设计与 M5 遗留问题的叠加，验收记录见 `plan.md`：
+
+1. **`compaction` 服务取不到**（`/compact` 一直回「不支持」）。`ctx.get(name)`
+   只返回提供者 fiber 已 ACTIVE 的实现，而 `compaction-basic` 依赖
+   `llm / tokenMeter / sessions`、激活晚于本插件；更根本的是 `dsh-web-app`
+   把 `compaction-basic` 在宿主平面 `disabled: true`，预设用 `cordis:group`
+   + `isolate: { compaction: true }` 自己挂——根 ctx 上永远看不到。接缝改为
+   两段查找：宿主平面取值函数 → `agentPresets.serviceFor(agent, 'compaction')`
+   （宿主官方口子，读 Agent 隔离预设组内的服务）。两处都无 → `unsupported`。
+2. **`/new` 的会话在桌面端显示「标准模式」**（M5 遗留）。缺
+   `agent-preset/selected` 持久事件 → 详见 `docs/agent-preset/plan.md`。
+
+## 边界
 
 - `/new` 不可被 `/stop` 取消：归档 / 新建是宿主调用、无 signal；通道停机时
   该任务跑完才收尾（at-most-once，回执照发）。可接受——两步都是毫秒级。

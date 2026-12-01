@@ -91,6 +91,20 @@ Then, in the iMessage card of the settings page:
 
 Saves apply hot, no restart needed.
 
+## Commands from the phone
+
+Send them in iMessage as-is. No admin role, no global settings are touched; commands never reach the AI and the receipt is immediate — no chunking, no typing delay. Only allowlisted numbers get a response. Matching is case-insensitive (`/Help` works) and takes no arguments — `/help me` goes to the AI as a normal message.
+
+| Command    | What it does                                                                              | Receipt                                                                                                   |
+| ---------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `/new`     | Start a fresh conversation. The old one is archived in DSH (recoverable on desktop, history kept) | Started a new conversation (the old one is archived)                                                      |
+| `/stop`    | Stop the current answer. Only interrupts an answer still being composed; one already sending finishes | Stopped / The reply is already sending / Nothing is running                                               |
+| `/compact` | Compact the current conversation's context (needs host support)                          | Compacted N earlier messages (~T tokens) / Nothing to compact yet / Busy right now / failed / not supported |
+| `/status`  | Channel, model and preset                                                                 | Three lines: channel (since, processed) / model / preset                                                  |
+| `/help`    | Show this help                                                                            | The command list                                                                                          |
+
+An unknown command gets a short notice and does not reach the AI either. `/new` and `/compact` wait for an in-flight answer on the same number to finish; to switch immediately, `/stop` first, then `/new`.
+
 ## Troubleshooting
 
 See the log quick-reference table in [AGENTS.md](./AGENTS.md): locate where the pipeline breaks (`~/.dsh-imessage/logs/`), or ask DSH itself to read those logs and track down the problem.
@@ -105,7 +119,9 @@ See the log quick-reference table in [AGENTS.md](./AGENTS.md): locate where the 
 | M4    | cordis host · MVP wrap-up                                   | [x]    |
 | M5    | Agent preset (dafeiyu package · settings dropdown)          | [x]    |
 | M6    | Media exchange (image inbox HEIC→JPEG · outbound files · quoted replies) | [x] |
-| M7–M9 | Identity context · command polish · companion outreach      | [ ]    |
+| M7    | Identity context (name · conversation origin)               | [x]    |
+| M8    | Commands (`/new` `/stop` `/compact` `/status` `/help`)      | [x]    |
+| M9    | Companion outreach                                          | [ ]    |
 
 See [PLAN.md](./docs/PLAN.md) (milestone roadmap), [docs/README.md](./docs/README.md) (per-requirement design index: one directory per requirement, each with a `plan.md`), and [ARCHITECTURE.md](./docs/ARCHITECTURE.md) (dsh-im deconstruction reference, confirmed decisions and risk mitigations).
 

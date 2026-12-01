@@ -1,6 +1,6 @@
 # M8 · 命令（commands）
 
-> 状态：**Step A / B / C 已实施**（2026-11-28），Step D 待做。命令集、回执纪律、
+> 状态：**已实施完成，真机验收通过（2026-12-01）**。命令集、回执纪律、
 > 分叉①α（管线并发化）、分叉③ε（去 `[dsh]` 前缀）均已由维护者定案。
 > 目标：让手机上的人不碰桌面也能「重开、叫停、看状态」。
 
@@ -258,6 +258,38 @@ src/host/channel.ts               装配：/status 快照（运行时长 / 处�
 6. `/xyz` → 「不认识的命令」；DSH 会话日志无该条 user 消息
 7. 非白名单号码发 `/new` → 无反应
 8. 多号码：A 的长回答期间 B 的消息与 `/status` 不被阻塞（分叉①α 附带收益）
+
+### 验收记录（2026-12-01 真机，macOS 15.7.3，DSH 0.2.2-rc.5）
+
+| # | 标准 | 结果 |
+| --- | --- | --- |
+| 1 | `/Help` 即时单条 | 通过。`command.received help` → `command.done` 137ms，无 `ask-start`（回执不进 AI） |
+| 2 | `/status` 恰三行 | 通过。100–129ms 即回；模型行 `provider/model`，人设行 = 生效预设 |
+| 3 | `/stop` 中止在途回答 | 通过。`pipeline.message-cancelled {phase:'ask'}`，该 guid 无后续 `ask-start`；**P5 实证**：DSH 会话日志 turn 27 以 `turn/end {reason:{kind:'aborted',reason:{kind:'user'}}}` 收口，`assistant/message` 不带 usage，之后无任何 turn/llm 事件（真的中止、不烧 token） |
+| 4 | `/new` 归档 + 换绑 + 称呼发布 | 通过。`router.session-archived` → `router.session-created {reason:'rebind-command'}` → `peer.published` 到新会话；`workspace.json` 归档集 10 → 13，旧会话在内、新会话不在 |
+| 5 | `/compact` 三态 | 通过。有历史 → `command.compact-done {seqs:4, tokens:603}`，会话日志实证 `compaction/start → summary → end`；新会话 → 「没有可压缩的内容」；「正忙」未构造（需桌面端同时在跑） |
+| 6 | `/xyz` | 未发（单测覆盖：回执回显且未知名不入日志） |
+| 7 | 非白名单无反应 | 单机单号无法构造，单测覆盖（`pipeline.message-skipped {reason:'not-allowlisted'}`） |
+| 8 | 多号码不互相阻塞 | 单号，以「长回答期间 `/status` 129ms 即回」代证（同一时点 ask 在途，分叉①α 的核心收益） |
+
+真机暴露并修复的两个问题（均先红后绿）：
+
+1. **`/compact` 一直回「当前宿主不支持压缩」**。两层原因：先是 `ctx.get('compaction')`
+   只返回提供者 fiber 已 ACTIVE 的实现、而 `compaction-basic` 激活晚于本插件（改为按调用
+   现取）；再是根因——`dsh-web-app` 组合把 `compaction-basic` 在宿主平面
+   `disabled: true`（"Presets own the human command"），预设用 `cordis:group` +
+   `isolate: { compaction: true }` 自己挂，根 ctx 上永远看不到。最终走宿主官方口子
+   `agentPresets.serviceFor(agent, 'compaction')`（读 Agent 隔离预设组内的服务）。
+   宿主平面与预设组都无 → 「不支持」（老宿主降级不变）。
+2. **`/new` 建的会话在桌面端显示为「标准模式」**。M5 起的遗留缺口：官方 session
+   controller 建会话时会在 setup 里追加持久事件 `agent-preset/selected`，UI 的
+   `presetForSession()` 读的是它（不是头部 meta）。我们只写了 meta + mount，UI 便视作
+   「未选预设的空白会话」，在首轮前打开时被 composer 默认值切成 `standard`。
+   按官方路径在 setup 里补记账后，新会话 seq 0 即 `agent-preset/selected {agentPreset:
+   'dafeiyu'}`。**M5 之前建的会话缺这条历史**，只能靠 `/new` 换代。
+
+`/status` 的「人设」取的是**配置值**（`live.agentPreset`），不是会话实际预设——配置
+真相，与桌面端会话标签可能短暂不一致（会话被外部切走时）；按设计不改。
 
 ## 明确不做
 
