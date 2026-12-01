@@ -117,10 +117,12 @@
 - 配置热更：`channel.config-updated`（`locale` / `allowlist` / `changed`）——
   UI 改 volatile 配置后立刻可见；重启后与 `channel.started` 的 `allowlist`
   对得上即证明持久化闭环
-- 单条消息链路：`pipeline.fetch`（仅非空批）→ `message-claimed` →
-  `pipeline.media-loaded`（仅有附件的消息）→ `ask-start` →
+- 单条消息链路：`pipeline.fetch`（仅非空批）→ `message-claimed`（M8 起
+  claim 即 cursor 终态，处理在 per-key 后台任务里进行，轮询不等待）→
+  `pipeline.media-loaded`（仅有附件的消息）→ `ask-start`（带 `attempt`）→
   `ask-done` → `reply-sent` → `message-done`；旁支 `message-skipped`、
-  `media-failed`、`image-skipped`、`send-failed`、`message-failed`、
+  `media-failed`、`image-skipped`、`send-failed`、`message-failed`（带
+  `attempt`）、`message-cancelled`（`/stop` 命中在途 ask）、
   `retry-exhausted`、`permission-stopped`
 - 外发附件（M6.2）：`artifact.queued`（交付工具声明，ask 流内）→
   `outbound.staged` → `file-sent`；旁支 `outbound.swept`（仅 deleted>0）、
@@ -129,6 +131,9 @@
   工具被拒不入队：`artifact.tool-rejected`（`reason`——无 agent 语境 /
   非 iMessage 会话 / 参数与限额拒绝，AI 会收到同文案的报错）
 - 会话：`router.session-created`、`router.orphan-session`
+- 命令（M8）：`command.received {name, key}`（未知名记 `name:'unknown'`——
+  未知名是用户正文）→ `command.done {name, ms}`；旁支
+  `command.receipt-failed`（非权限的回执失败）、`command.status-unavailable`
 - 身份上下文（M7）：`peer.published`（启动全量 / 配置热更（contacts 变化）/
   新会话首绑时，每绑定一条；字段 conversationKey/sessionId/named，
   称呼文本永不入日志；称呼存 profile config 的 contacts 字段，

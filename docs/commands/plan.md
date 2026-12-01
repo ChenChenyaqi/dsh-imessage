@@ -1,7 +1,7 @@
 # M8 · 命令（commands）
 
-> 状态：**设计定稿，待实施**（2026-11-26）。命令集、回执纪律、分叉①α
-> （管线并发化）、分叉③ε（去 `[dsh]` 前缀）均已由维护者定案。
+> 状态：**Step A / B 已实施**（2026-11-28），Step C / D 待做。命令集、回执纪律、
+> 分叉①α（管线并发化）、分叉③ε（去 `[dsh]` 前缀）均已由维护者定案。
 > 目标：让手机上的人不碰桌面也能「重开、叫停、看状态」。
 
 ## 定案（维护者，2026-11-26）
@@ -96,16 +96,17 @@ loop（轮询，永不 await 消息处理）:
       locked（/new /compact）      → 同普通消息进任务（见下）
     claim = persist(rowId, markSeen)      ← 一次落盘，cursor 与 seenIds 同步
     enqueue(key, () => task(msg))         per-key 锁 FIFO，异 key 并行
+  空批：inflight 空且无排队 → onIdle?()（测试停机缝）→ sleep(intervalMs)
 
 task(msg):
   inflight.set(key, { controller, phase: 'ask' })
   for attempt in 1..MAX_ASK_RETRIES:
     try   ask(AbortSignal.any([channel, controller.signal])) → break
     catch 权限错误（send/notice 抛 -1743）→ log permission-stopped，
-                                              deps.requestStop()；return
+                                              internal.abort()；return
           controller 被用户 abort → log message-cancelled；return  不重试不告知
           channel abort              → 静默收尾；return
-          attempt < max → sleep(intervalMs, channelSignal) 后重试
+          attempt < max → sleep(intervalMs, taskSignal) 后重试
           否则            → log retry-exhausted + sendSystem(replyUnavailable)；return
   inflight.phase = 'send'；sendHumanized(…, channelSignal)（失败 = 吞）
   交付附件（不变）；log message-done
@@ -122,10 +123,12 @@ unmarkSeen)` 路径、`already-seen` 的「终态恢复」语义、跨轮 `retry
 map、重试时「中断本批」的 `break`。不变量不变：claim 先于任何副作用；
 send 失败不重试不重发；权限被收回即停机。
 
-### 分叉② 命令识别 → 定案建议
+### 分叉② 命令识别 → 定案（Step A 已实施）
 
-- `^/([a-z]+)(\s.*)?$`，trim 后**大小写不敏感**——iOS 键盘会自动把首字母
-  大写，用户实际发出的是 `/New`。
+- `^/([a-z]+)$`：trim 后**大小写不敏感**（iOS 键盘会自动把首字母大写，用户
+  实际发出的是 `/New`），开头全角斜杠归一；**严格无参**——命令名后跟任何
+  内容都不算命令，照常进 AI（本期五条命令都不吃参数，最小误判面；
+  Step A 细化）。
 - 仅纯文本：带附件的消息即使文本命中也不拦截，照常进 AI（dsh-im 同款）。
 - 未命中命令表的 `/xyz` → 回执 `common.unknownCommand`，同样不进 AI
   （M3 预埋键终于启用）。`/path/to` 这类多斜杠不匹配，照常进 AI。
@@ -143,9 +146,9 @@ send 失败不重试不重发；权限被收回即停机。
 
 ```
 src/core/commands/
-  parse.ts      parseCommand(text) → { name, args } | null   纯函数
-  catalog.ts    命令表：name / 处理方式 inline|locked / help 行 i18n 键
-  dispatch.ts   ParsedCommand → CommandPlan
+  parse.ts      parseSlashCommand(text) → { name } | null   纯函数
+  catalog.ts    COMMAND_CATALOG：name / mode inline|locked；/help 说明键由 name 推导
+  dispatch.ts   planCommand({ text, hasAttachments }) → CommandPlan
 src/core/router/pipeline.ts       并发化 + 命令分发 + inflight 登记
 src/core/router/session-router.ts rebind(key)：归档旧 → createSession → 落盘 → onSessionCreated
 src/core/types/dsh.ts             DshPort 可选扩展：archiveSession? / compact?
@@ -158,17 +161,19 @@ src/host/channel.ts               装配：/status 快照（运行时长 / 处�
 逐命令语义：
 
 - `/help`（inline）：按 catalog 渲染，一行一条。
-- `/status`（inline）：恰三行——通道（运行时长 + 已处理条数，作为「正常」的
-  证据；回执能到本身即通道活着）、模型（`agentDefaultModel.currentSelection()`）、
-  人设（显示名优先，拿不到回退 id）。
-- `/stop`（inline）：查 `inflight.get(key)`，三态回执——`phase:'ask'` → abort
-  +「已停止」；`phase:'send'` →「回复已经在发了」（不动）；无在途 →「没有在跑
-  的任务」。**只中断 ask 阶段**：回复一旦开始
-  分段发送就发完，不产生半截回复。实现：ask 收
-  `AbortSignal.any([channelSignal, msgSignal])`，`sendHumanized` 仍只收
-  channelSignal（通道级 stop 覆盖全程不变）。被中断的任务以取消原因区分
-  （`msgSignal.reason` 为专用标记类）→ 终态 `cancelled`：保持 claim、不重试、
-  不发「稍后再问」。
+- `/status`（inline）：恰三行——通道（启动时刻 `HH:mm` + 已处理条数，作为
+  「正常」的证据；回执能到本身即通道活着）、模型
+  （`agentDefaultModel.currentSelection()`，探针 P3 定字段）、人设（显示名
+  优先，拿不到回退 id，探针 P4）。
+- `/stop`（inline）：查该会话在途队列的**队首**（已入队未启动也算），三态
+  回执——`phase` 为 `queued` / `ask` → 先 abort 再回「已停止」；`phase:'send'`
+  →「回复已经在发了」（不动）；无在途 →「没有在跑的任务」。**只中断 ask
+  阶段**：回复一旦开始分段发送就发完，不产生半截回复。实现：ask 与重试间隙
+  的 sleep 收 `AbortSignal.any([channelSignal, controller.signal])`，
+  `sendHumanized` 只收 channelSignal（通道级 stop 覆盖全程不变）。被中断的
+  任务以 `controller.signal.aborted` 识别 → 终态 `cancelled`：保持 claim、
+  不重试、不发「稍后再问」，计入 processed（用户自己叫停）。
+  队首之后排队的消息照常回答。
 - `/new`（locked）：归档旧会话（`stopActivity: true`，`WorkspaceUnknownSessionError`
   容忍）→ 新建 → 落盘 → 回执。`onSessionCreated` 自然触发 M7 称呼段发布到
   新会话。走锁 = 等在途回答发完再换绑；用户若想立刻换，先 `/stop` 再 `/new`。
@@ -196,8 +201,12 @@ src/host/channel.ts               装配：/status 快照（运行时长 / 处�
 
 日志（成功路径也打点，正文永不入日志）：
 
-- `command.received {name, key}`（不记 args）、`command.done {name, ms}`
-- `pipeline.message-cancelled {guid, key, phase:'ask'}`
+- `command.received {name, key}`（不记消息原文；未知名记 `name:'unknown'`——
+  未知名是用户正文）、`command.done {name, ms}`；旁支
+  `command.receipt-failed {name, key, error}`（非权限的回执失败）、
+  `command.status-unavailable {error}`（模型/人设快照抛错，降级 `'-'`）
+- `pipeline.message-cancelled {guid, key, phase:'ask'}`；`pipeline.ask-start` 与
+  `pipeline.message-failed` 增 `attempt`（1 起）
 - `router.session-archived {sessionId}`；既有 `router.session-created` 增
   `reason: 'rebind-command'`
 - `command.compact-done {shadowedSeqs, shadowedTokens}` /
@@ -208,8 +217,9 @@ src/host/channel.ts               装配：/status 快照（运行时长 / 处�
 - **Step A 纯逻辑**（零宿主）：parse / catalog / dispatch + i18n + `sendSystem`
   去前缀（含 docs/ 内 `[dsh]` 定案句反向更新）+ 单测；`pnpm check` 绿即可停。
   实施清单见 [step-a.md](./step-a.md)。
-- **Step B 管线并发化**：按 α 终态状态机重构 + at-most-once 不变量测试迁移 +
-  `/stop` `/help` `/status` 内联 + channel 装配。
+- **Step B 管线并发化**（已实施 2026-11-28）：按 α 终态状态机重构 + at-most-once
+  不变量测试迁移 + `/stop` `/help` `/status` 内联 + channel 装配。实施清单与
+  实施记录见 [step-b.md](./step-b.md)。
 - **Step C `/new` `/compact`**：`router.rebind` + `port.archiveSession` /
   `port.compact` + 宿主探针（见下）+ 回执。
 - **Step D 文档**：README 命令段（用户可见）、AGENTS 事件表与排查表、

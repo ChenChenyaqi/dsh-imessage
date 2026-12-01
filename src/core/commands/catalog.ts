@@ -10,10 +10,20 @@ export type CommandName = 'new' | 'stop' | 'help' | 'compact' | 'status';
 /** inline = 轮询循环内即时处理；locked = 经 per-key 锁串行。 */
 export type CommandMode = 'inline' | 'locked';
 
-export interface CommandDef {
-  readonly name: CommandName;
-  readonly mode: CommandMode;
+/** locked 命令（/new /compact）：与会话在途工作串行。 */
+export interface LockedCommandDef {
+  readonly name: 'new' | 'compact';
+  readonly mode: 'locked';
 }
+
+/** inline 命令（/stop /help /status）：轮询循环内即时回执。 */
+export interface InlineCommandDef {
+  readonly name: 'stop' | 'help' | 'status';
+  readonly mode: 'inline';
+}
+
+/** 按 mode 可判别的联合：mode 收窄即 name 集合收窄（分派处无需死分支）。 */
+export type CommandDef = LockedCommandDef | InlineCommandDef;
 
 /** 顺序即 /help 的行序。 */
 export const COMMAND_CATALOG: readonly CommandDef[] = [

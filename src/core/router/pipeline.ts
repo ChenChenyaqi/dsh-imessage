@@ -17,9 +17,11 @@
 //   - SendError(automation-permission)：权限被收回，重试只会刷屏 -1743
 //     → 内部 abort 停整个通道，RunResult.permission-stopped。
 //
-// 取消（/stop，Step B4 接入）：ask 收 taskSignal = 通道 signal 与任务
-// controller 的合取；send 只收通道 signal——回复一旦开始发就发完，不产生
-// 半截话。
+// 取消（/stop）：ask 收 taskSignal = 通道 signal 与任务 controller 的合取；
+// send 只收通道 signal——回复一旦开始发就发完，不产生半截话。
+//
+// 命令（M8）：认领后先过 planCommand——/stop /help /status 与未知名在循环内
+// 联即时回执（不进 AI）；/new /compact 经 per-key 锁串行；带附件不拦截。
 //
 // 停机：任一 signal abort → 循环退出 → 等全部在途任务 settle → RunResult
 // （stop() 的「abort → 等收尾 → 关库」顺序依赖这一步）。
@@ -46,6 +48,9 @@ import type { MessageAttachment, NormalizedMessage } from '../types/messages';
 import type { ChannelState } from '../types/state';
 import { evaluateGate, markSeen } from './gate';
 import { makeKeyedLock, type SessionRouter } from './session-router';
+import { renderHelp, type InlineCommandDef, type LockedCommandDef } from '../commands/catalog';
+import { planCommand } from '../commands/dispatch';
+import type { TFunction } from '../i18n';
 
 /** 单条消息 ask 失败的最大尝试次数（首答 + 重试），超过即吞 + 告知（定案 B+）。 */
 export const MAX_ASK_RETRIES = 3;
@@ -72,6 +77,10 @@ export interface PipelineDeps {
   readonly replyUnavailableText: string;
   /** 附件发送失败告知（M6.2）：入参文件名，返回完整通知文本。 */
   readonly fileFailedNotice: (fileName: string) => string;
+  /** 翻译函数（M8 命令回执；host 在 locale 热更时整体替换）。 */
+  readonly t: TFunction;
+  /** /status 的模型与人设（M8）；缺省或抛错 → '-'。 */
+  readonly commandStatus?: () => { readonly model: string; readonly preset: string };
   /** 回复风格（分段开关/上限/延时系数）。用时读 → UI 热改立即生效。 */
   readonly replyStyle?: () => ReplyStyle;
   /** 媒体加载（M6.1 收图；已绑定 IO deps 的高阶面，host 组装层注入）。
@@ -119,13 +128,20 @@ const isPermissionError = (err: unknown): boolean =>
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+/** 本地时刻 HH:mm（/status 的 since；不做时长换算，避免本地化长文本）。 */
+const formatClock = (ms: number): string => {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+};
+
 /** 任务终态。aborted = 被通道停机打断（半途而废，不计处理数）。 */
 type TaskOutcome = 'done' | 'cancelled' | 'aborted' | 'permission-stopped';
 
-/** 在途登记（per key；/stop 查表用）。phase 决定取消是否生效。 */
+/** 在途登记（per key FIFO；/stop 只看队首 = 当前在办的那条）。
+ *  phase：queued（已入队未启动）→ ask（可被用户取消）→ send（不可取消）。 */
 interface InflightEntry {
   readonly controller: AbortController;
-  phase: 'ask' | 'send';
+  phase: 'queued' | 'ask' | 'send';
 }
 
 // ---------------------------------------------------------------------------
@@ -176,9 +192,9 @@ export async function runPipeline(
   /** 空闲回调是否已发（有产出即复位，避免每轮空调用）。 */
   let idleNotified = false;
 
-  // per-key 串行锁：同 key 任务排队、异 key 并行；在途表按 key 唯一
+  // per-key 串行锁：同 key 任务排队、异 key 并行；在途表按 key 记 FIFO 队列
   const withLock = makeKeyedLock();
-  const inflight = new Map<string, InflightEntry>();
+  const inflight = new Map<string, InflightEntry[]>();
   /** 全部已入队（含排队中）任务，停机时等它们 settle。 */
   const pending = new Set<Promise<TaskOutcome>>();
 
@@ -257,6 +273,44 @@ export async function runPipeline(
       });
     }
     return parts;
+  };
+
+  /** 本次通道启动的本地时刻（/status 的 since；不做时长换算）。 */
+  const since = formatClock(now());
+  const STATUS_FALLBACK = { model: '-', preset: '-' } as const;
+  /** 模型/人设快照：宿主服务缺失或抛错都降级为 '-'（/status 永不打断循环）。 */
+  const statusInfo = (): { readonly model: string; readonly preset: string } => {
+    try {
+      return deps.commandStatus?.() ?? STATUS_FALLBACK;
+    } catch (err) {
+      log?.warn('command.status-unavailable', { error: errorText(err) });
+      return STATUS_FALLBACK;
+    }
+  };
+
+  /** 内联命令的回执文案（有副作用的只有 /stop：先 abort 队首任务再回执）。 */
+  const inlineText = (def: InlineCommandDef, msg: NormalizedMessage): string => {
+    const key = msg.conversationKey;
+    switch (def.name) {
+      case 'help':
+        return renderHelp(deps.t);
+      case 'status': {
+        const info = statusInfo();
+        return deps.t('command.status', {
+          since,
+          processed,
+          model: info.model,
+          preset: info.preset,
+        });
+      }
+      case 'stop': {
+        const head = inflight.get(key)?.[0];
+        if (head === undefined) return deps.t('command.stop.idle');
+        if (head.phase === 'send') return deps.t('command.stop.sending');
+        head.controller.abort(new Error('stopped by user'));
+        return deps.t('command.stop.done');
+      }
+    }
   };
 
   /** ask 阶段（route → 告知 → ask 流，含任务内重试）。成功返回回复与会话，
@@ -344,13 +398,34 @@ export async function runPipeline(
 
   /** 单条消息的后台任务（per-key 锁内）：ask（任务内重试）→ send → 交付。
    *  claim 已在入队前落盘；本函数不再碰状态文件。 */
-  const runTask = async (msg: NormalizedMessage, claimAt: number): Promise<TaskOutcome> => {
+  const runTask = async (
+    msg: NormalizedMessage,
+    locked: LockedCommandDef | undefined,
+    entry: InflightEntry,
+    queue: InflightEntry[],
+    claimAt: number,
+  ): Promise<TaskOutcome> => {
     const { conversationKey: key, guid } = msg;
-    const entry: InflightEntry = { controller: new AbortController(), phase: 'ask' };
-    inflight.set(key, entry);
     // 用户级取消只作用于 ask 阶段（send 用通道级 signal）
     const taskSignal = AbortSignal.any([channelSignal, entry.controller.signal]);
     try {
+      if (locked !== undefined) {
+        // /new /compact：Step C 在此换成真实执行；过渡期告知未就绪（不进 AI）
+        const { name } = locked;
+        log?.info('command.received', { name, key });
+        try {
+          await sender.sendSystem(key, deps.t('common.notReady'));
+        } catch (err) {
+          if (isPermissionError(err)) {
+            log?.error('pipeline.permission-stopped', { guid });
+            return 'permission-stopped';
+          }
+          log?.warn('command.receipt-failed', { name, key, error: errorText(err) });
+        }
+        log?.info('command.done', { name, ms: now() - claimAt });
+        return 'done';
+      }
+      entry.phase = 'ask';
       const asked = await attemptAsk(msg, entry, taskSignal);
       if (typeof asked === 'string') return asked;
       const { reply, sessionId } = asked;
@@ -450,15 +525,29 @@ export async function runPipeline(
       });
       return 'done';
     } finally {
-      if (inflight.get(key) === entry) inflight.delete(key);
+      // 出队：per-key 锁保证任务按入队序串行结束，收尾的一定是队首
+      queue.shift();
+      if (queue.length === 0) inflight.delete(key);
     }
   };
 
   /** 入队：per-key 锁内执行；任务终态在这里汇总（计数 / 停机）。
    *  任务 promise 永不冒泡——runTask 各段均有 catch，rejection 只可能来自
    *  未来改动的疏漏，兜底吞掉并留痕，绝不让循环失去对任务的控制。 */
-  const enqueue = (msg: NormalizedMessage, claimAt: number): void => {
-    const task = withLock(msg.conversationKey, () => runTask(msg, claimAt));
+  const enqueue = (
+    msg: NormalizedMessage,
+    locked: LockedCommandDef | undefined,
+    claimAt: number,
+  ): void => {
+    // 在途登记在入队时（而非任务启动时）：同一拍里的 /stop 也能命中尚未启动的队首
+    const entry: InflightEntry = { controller: new AbortController(), phase: 'queued' };
+    let queue = inflight.get(msg.conversationKey);
+    if (queue === undefined) {
+      queue = [];
+      inflight.set(msg.conversationKey, queue);
+    }
+    queue.push(entry);
+    const task = withLock(msg.conversationKey, () => runTask(msg, locked, entry, queue, claimAt));
     pending.add(task);
     task.then(
       (outcome) => {
@@ -568,10 +657,53 @@ export async function runPipeline(
           chars: msg.text.length,
         });
 
-        enqueue(msg, claimAt);
+        // 命令分派：内联命令即时回执；普通消息与 locked 命令进任务
+        const plan = planCommand({
+          text: msg.text,
+          hasAttachments: (msg.attachments?.length ?? 0) > 0 || msg.quotedImage !== undefined,
+        });
+        if (plan.kind === 'not-command') {
+          enqueue(msg, undefined, claimAt);
+          continue;
+        }
+        let name: string;
+        let receipt: string;
+        if (plan.kind === 'unknown') {
+          name = 'unknown'; // 未知名是用户正文，不入日志（回执照常回显）
+          receipt = deps.t('common.unknownCommand', { command: `/${plan.name}` });
+        } else if (plan.def.mode === 'locked') {
+          enqueue(msg, plan.def, claimAt);
+          continue;
+        } else {
+          name = plan.def.name;
+          receipt = inlineText(plan.def, msg);
+        }
+        const receivedAt = now();
+        log?.info('command.received', { name, key: msg.conversationKey });
+        try {
+          await sender.sendSystem(msg.conversationKey, receipt);
+        } catch (err) {
+          if (isPermissionError(err)) {
+            log?.error('pipeline.permission-stopped', { guid: msg.guid });
+            processed += 1;
+            stopReason = 'permission-stopped';
+            internal.abort(new Error('permission-stopped'));
+            return drain('permission-stopped');
+          }
+          log?.warn('command.receipt-failed', {
+            name,
+            key: msg.conversationKey,
+            error: errorText(err),
+          });
+        }
+        log?.info('command.done', { name, ms: now() - receivedAt });
+        processed += 1;
+        // 回执期间若停机：本批余下行不再认领（未认领 = 重启后照常处理）
+        if (channelSignal.aborted) return drain(stopReason ?? 'aborted');
       }
     } catch (err) {
-      if (channelSignal.aborted) return drain(stopReason ?? 'aborted');
+      // 批循环体现在没有 await：停机只会在此处的同步段之外被观察到（循环顶 /
+      // 内联回执之后），走到这里必是未中止状态下的真异常
       log?.error('pipeline.fatal', { error: errorText(err) });
       return drain('fatal');
     }

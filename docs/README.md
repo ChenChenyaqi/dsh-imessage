@@ -22,4 +22,4 @@
 
 ## 进行中
 
-- [commands/](./commands/plan.md) — M8 命令：`/new` `/stop` `/help` `/compact` `/status`（不进 AI、回执不延时不分段）；设计定稿待实施——管线并发化（`/stop` 前提）+ 去 `[dsh]` 前缀
+- [commands/](./commands/plan.md) — M8 命令：`/new` `/stop` `/help` `/compact` `/status`（不进 AI、回执不延时不分段）；实施中——Step A（命令契约层 + 去 `[dsh]` 前缀，[step-a.md](./commands/step-a.md)）与 Step B（管线并发化 + `/stop` `/help` `/status`，[step-b.md](./commands/step-b.md)）已完成，Step C / D 待做
