@@ -29,6 +29,12 @@
   `agentPresets.resolve(id)` → `meta.agentPreset`（持久化记账，
   resume 保持同组合）+ setup 回调内 `mount(agentContext, resolved)`
   （组合挂载是人设生效唯一路径；只传 meta 不生效）
+- **补记持久选择**（M8 真机修正，2026-12-01）：setup 里 mount 之后还要
+  `agent.session.append('agent-preset/selected', { agentPreset })`——UI 的
+  `presetForSession()` 读会话日志的这条事件，不是头部 meta。缺它时空白会话在
+  桌面端被打开会被 composer 默认值（标准模式）经 `select()` 改写，表现为
+  「明明配了 dafeiyu，新会话却是 standard」。官方 session controller 同款
+  （`reuseSetup` 里按 `presetForSession(session) !== target` 补写）
 
 ## 降级（逐会话，warn 不停机）
 

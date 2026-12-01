@@ -20,6 +20,11 @@ export interface FakeSender extends ImessageSender {
   failNextSystem(err: Error): void;
   /** 注入：第 n 次（0 基）sendFile 调用抛出（M6.2 Step B 用）。 */
   failFileAt(index: number, err: Error): void;
+  /** 注入：第 n 次（0 基）sendText 调用在 gate 放行前挂起（真实语义：
+   *  osascript 发送在途；M8 /stop 的 send 阶段用例）。 */
+  holdTextAt(index: number, gate: Promise<void>): void;
+  /** 注入：第 n 次（0 基）sendSystem 调用在 gate 放行前挂起（内联回执在途）。 */
+  holdSystemAt(index: number, gate: Promise<void>): void;
 }
 
 export function makeFakeSender(): FakeSender {
@@ -27,6 +32,8 @@ export function makeFakeSender(): FakeSender {
   let failText: { index: number; err: Error } | null = null;
   let failSystem: Error | null = null;
   let failFile: { index: number; err: Error } | null = null;
+  let holdText: { index: number; gate: Promise<void> } | null = null;
+  let holdSystem: { index: number; gate: Promise<void> } | null = null;
   let fileSeq = 0;
 
   const maybeFail = (isText: boolean) => {
@@ -53,12 +60,20 @@ export function makeFakeSender(): FakeSender {
     failFileAt(index, err) {
       failFile = { index, err };
     },
+    holdTextAt(index, gate) {
+      holdText = { index, gate };
+    },
+    holdSystemAt(index, gate) {
+      holdSystem = { index, gate };
+    },
     async sendText(address, text) {
       maybeFail(true);
+      if (holdText && holdText.index === sent.length) await holdText.gate;
       sent.push({ kind: 'text', address, text });
     },
     async sendSystem(address, text) {
       maybeFail(false);
+      if (holdSystem && holdSystem.index === sent.length) await holdSystem.gate;
       sent.push({ kind: 'system', address, text });
     },
     async sendFile(address, path) {

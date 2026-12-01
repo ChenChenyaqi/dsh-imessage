@@ -12,6 +12,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { asHostMessageId, asHostSessionId } from '@/host/dsh-api';
+import type { HostCompactionService } from '@/host/dsh-port';
 import type {
   HostAgent,
   HostAgentCancelCause,
@@ -85,11 +86,14 @@ export interface FakeDshHost {
     readonly sessionTitle: HostSessionTitleService;
     /** 最近一次 agents.create 的 meta（preset 断言用）。 */
     readonly agentsCreateMeta: { lastCreateMeta: Record<string, unknown> | undefined };
-    /** 默认自带的 agentPresets 最小面（preset 全链路用例）。 */
+    /** 默认自带的 agentPresets 最小面（preset 全链路用例；resolve 可带显示名，P4）。 */
     readonly agentPresets: {
-      resolve(id?: string): Promise<{ id: string }>;
+      resolve(id?: string): Promise<{ id: string; name?: string }>;
       mount(ctx: unknown, id: string): Promise<unknown>;
     };
+    /** M8 /compact：compaction 服务最小 fake（服务本体；观测面在 host 顶层
+     *  compactionFake，dropService 模拟老宿主）。 */
+    readonly compaction: () => HostCompactionService | undefined;
     /** M7 身份上下文：照官方形状的 systemPrompt 最小 fake（服务本体；
      *  观测面在 host 顶层 systemPromptFake，dropService 模拟老宿主）。 */
     readonly systemPrompt: HostSystemPromptService | undefined;
@@ -125,6 +129,25 @@ export interface FakeDshHost {
   failNextAttach(error: Error): void;
   /** 下一次 agents.resume 抛错（一次性，非 NotFound 类错误注入用）。 */
   failNextResume(error: Error): void;
+  /** 下一次 workspaceRegistry.archiveSession 抛错（一次性，/new 失败路径）。 */
+  failNextArchive(error: Error): void;
+  /** 归档调用台账（按序）。 */
+  readonly archiveCalls: ReadonlyArray<{ sessionId: string; stopActivity: boolean | undefined }>;
+  /** 编排下一次 compactNow：结果（seqs 条 / tokens 估算）或失败 code；
+   *  不编排 = null（无可压缩内容）。 */
+  scriptCompaction(input: { seqs?: number; tokens?: number } | { fail: string }): void;
+  /** compaction fake 的观测面。 */
+  readonly compactionFake: {
+    readonly calls: ReadonlyArray<{ sessionId: string }>;
+    /** 下一次 compactNow 在 gate 放行前挂起（取消用例）。 */
+    holdNext(gate: Promise<void>): void;
+    /** 模拟老宿主：服务缺席（/compact 回「不支持」）。 */
+    dropService(): void;
+    /** 服务激活（真机上 compaction-basic 晚于插件激活；按调用现取即可见）。 */
+    restoreService(): void;
+  };
+  /** preset 显示名（P4：resolve 带 name ?? id）。 */
+  setPresetName(id: string, name: string): void;
   /** 当前某事件的监听器数（验证适配层卸载干净）。 */
   listenerCount(event: HostEventName): number;
   /** 模型选择（agents.create 未带 agentOptions 时的兜底源）。 */
@@ -175,6 +198,9 @@ export function makeFakeDshHost(): FakeDshHost {
   let failNext: Error | undefined;
   let failNextAttach: Error | undefined;
   let failNextResume: Error | undefined;
+  let failNextArchive: Error | undefined;
+  const archiveCalls: Array<{ sessionId: string; stopActivity: boolean | undefined }> = [];
+  const presetNames = new Map<string, string>();
   let modelSelection = { provider: 'fake-provider', model: 'fake-model' };
   let eventSeq = 0;
 
@@ -447,10 +473,22 @@ export function makeFakeDshHost(): FakeDshHost {
         setupRan: false,
       });
       servicesMeta.lastCreateMeta = input.meta as Record<string, unknown> | undefined;
+      const fakeSession = {
+        id: sessionId,
+        // 官方 Session.append(type, data)：UI 的 presetForSession 读这条日志
+        append(type: string, data: Record<string, unknown>) {
+          log.push({ kind: 'session.append', sessionId, type, data });
+        },
+      } as unknown as HostSessionObject;
       if (typeof input.setup === 'function') {
-        // 真宿主事实：setup 在注册表发布前执行（组合挂载的唯一时机）
-        await input.setup({ fake: 'agent-context' } as never);
-        const row = log[log.length - 1] as (typeof log)[number] & { setupRan?: boolean };
+        // 真宿主事实：setup 在注册表发布前执行（组合挂载的唯一时机），且在
+        // session/created 之后——官方 AgentSetup(agentCtx, agent) 两参，这里
+        // 先给一个只带 session 的本体（setup 只会用到 agent.session）
+        await input.setup({ fake: 'agent-context' } as never, { session: fakeSession });
+        // setup 可能往日志里追加（如 agent-preset/selected 记账），按 id 回找 create 行
+        const row = log.find(
+          (entry) => entry.kind === 'agents.create' && entry.sessionId === sessionId,
+        ) as (typeof log)[number] & { setupRan?: boolean };
         if (row && 'setupRan' in row) row.setupRan = true;
       }
       const record: AgentRecord = {
@@ -461,12 +499,13 @@ export function makeFakeDshHost(): FakeDshHost {
         status: 'idle',
         turn: 0,
       };
-      const fakeSession = { id: sessionId } as unknown as HostSessionObject;
       // 真宿主事实：get 返回的对象即增强 Agent 本体（= handle.agent），
       // 官方类型只承诺 {id}；fake 同样在本体上直接挂 id
-      const agent: HostAgent & { id: HostSessionId } = {
+      const agent: HostAgent & { id: HostSessionId; ctx: unknown } = {
         id: sessionId,
         session: fakeSession,
+        // 官方 Agent.ctx：agent 作用域的 Context（预设组 serviceFor 据此定位隔离域）
+        ctx: { fake: 'agent-scope' },
         get status() {
           return record.status;
         },
@@ -560,6 +599,25 @@ export function makeFakeDshHost(): FakeDshHost {
     get archivedSessionIds(): ReadonlyArray<HostSessionId> {
       return archivedSessionIds;
     },
+    async archiveSession(sessionId, options) {
+      archiveCalls.push({ sessionId, stopActivity: options?.stopActivity });
+      if (failNextArchive) {
+        const error = failNextArchive;
+        failNextArchive = undefined;
+        throw error;
+      }
+      // 源码事实：已归档幂等；既不活也不在持久层 = WorkspaceUnknownSessionError
+      if (archivedSessionIds.includes(sessionId)) return;
+      if (!agents.has(sessionId) && !persistedSessions.has(sessionId)) {
+        const error = new Error(`cannot archive session '${sessionId}'`) as Error & {
+          name: string;
+        };
+        error.name = 'WorkspaceUnknownSessionError';
+        throw error;
+      }
+      archivedSessionIds.push(sessionId);
+      log.push({ kind: 'workspaceRegistry.archiveSession', sessionId });
+    },
   };
 
   const agentDefaultModel: HostAgentDefaultModelService = {
@@ -593,6 +651,7 @@ export function makeFakeDshHost(): FakeDshHost {
       mount(ctx: unknown, id: string): Promise<unknown>;
     };
     systemPrompt: HostSystemPromptService | undefined;
+    compaction: () => HostCompactionService | undefined;
   } = {
     agents: agentsService,
     workspaceRegistry,
@@ -604,12 +663,47 @@ export function makeFakeDshHost(): FakeDshHost {
       // dropService() 后 = 模拟老宿主（无该服务，可选探测降级）
       return promptServiceActive ? systemPromptService : undefined;
     },
+    compaction: () => (compactionActive ? compactionService : undefined),
+  };
+  // M8 /compact：compaction 服务 fake（runMaintenance 维度不模拟——
+  // 适配层只透传活 agent 与 signal）
+  const compactionScripts: Array<{
+    readonly result: { shadowedSeqs: readonly unknown[]; shadowedTokenCount: number } | null;
+    readonly fail?: string;
+  }> = [];
+  const compactionCalls: Array<{ sessionId: string }> = [];
+  let compactionGate: Promise<void> | undefined;
+  let compactionActive = true;
+  const compactionService: HostCompactionService = {
+    async compactNow(agent, signal) {
+      const sessionId = (agent as { session: { id: string } }).session.id;
+      compactionCalls.push({ sessionId });
+      log.push({ kind: 'compaction.compactNow', sessionId });
+      const gate = compactionGate;
+      if (gate) {
+        compactionGate = undefined;
+        await gate;
+      }
+      signal.throwIfAborted();
+      const script = compactionScripts.shift() ?? { result: null };
+      if (script.fail !== undefined) {
+        const error = new Error(script.fail) as Error & { name: string; code: string };
+        error.name = 'ManualCompactionError';
+        error.code = script.fail;
+        throw error;
+      }
+      return script.result;
+    },
   };
   // 默认带 agentPresets 最小面（preset 全链路用例；注入失败走 dsh-port 测试）
   const presetMounts: Array<{ id: string }> = [];
   function defaultPresets() {
     return {
-      resolve: async (id?: string) => ({ id: id ?? 'host-default' }),
+      resolve: async (id?: string) => {
+        const resolved = id ?? 'host-default';
+        const name = presetNames.get(resolved);
+        return { id: resolved, ...(name === undefined ? {} : { name }) };
+      },
       mount: async (_ctx: unknown, id: string) => {
         presetMounts.push({ id });
         return undefined;
@@ -646,6 +740,37 @@ export function makeFakeDshHost(): FakeDshHost {
     },
     failNextResume(error) {
       failNextResume = error;
+    },
+    failNextArchive(error) {
+      failNextArchive = error;
+    },
+    archiveCalls,
+    scriptCompaction(input) {
+      compactionScripts.push(
+        'fail' in input
+          ? { result: null, fail: input.fail }
+          : {
+              result: {
+                shadowedSeqs: Array.from({ length: input.seqs ?? 2 }, (_, i) => i + 1),
+                shadowedTokenCount: input.tokens ?? 100,
+              },
+            },
+      );
+    },
+    compactionFake: {
+      calls: compactionCalls,
+      holdNext(gate) {
+        compactionGate = gate;
+      },
+      dropService() {
+        compactionActive = false;
+      },
+      restoreService() {
+        compactionActive = true;
+      },
+    },
+    setPresetName(id, name) {
+      presetNames.set(id, name);
     },
     listenerCount(event) {
       return listeners.get(event)?.size ?? 0;

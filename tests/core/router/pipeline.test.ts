@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import { asSessionId } from '@/core/types/dsh';
+
 import type { ChatDbRow } from '@/core/imessage/chatdb';
 import { SendError } from '@/core/imessage/sender';
 import { runPipeline, type PipelineOptions } from '@/core/router/pipeline';
@@ -14,6 +16,8 @@ import { makeArtifactCollector } from '@/core/router/artifacts';
 import { OUTBOUND_PREFIX } from '@/core/imessage/outbound';
 import { makeRow } from '../../helpers/chatdb-rows';
 import type { Logger } from '@/core/log/jsonl';
+import { makeT, type TFunction } from '@/core/i18n';
+import { renderHelp } from '@/core/commands/catalog';
 
 // ---------------------------------------------------------------------------
 // 测试组装：真 router/gate + fake IO 边界。run() 到 fetch 队列耗尽即
@@ -28,8 +32,9 @@ interface Harness {
   readonly collector: import('@/core/router/pipeline').PipelineDeps['collector'];
   /** 跑到 idle（fetch 队列耗尽）返回 RunResult。可覆盖 options（测试边角分支用）。 */
   run(overrides?: Partial<PipelineOptions>): ReturnType<typeof runPipeline>;
-  /** 预填一批行（按序消费）。 */
-  feed(rows: ChatDbRow[]): void;
+  /** 预填一批行（按序消费）；beforeFetch 在该批被拉取前执行（制造确定性的
+   *  「批间热更」时机——并发后不能靠「上一条 ask 完成时」）。 */
+  feed(rows: ChatDbRow[], beforeFetch?: () => void): void;
   /** 预置 fetch 抛错（按序消费）。 */
   feedFetchError(err: Error): void;
   /** 直接改内存 state（预置崩溃现场等）。 */
@@ -49,6 +54,8 @@ interface Harness {
   swapUnavailableText(text: string): void;
   /** 运行中热换回复风格（模拟 UI 改分段开关）。 */
   swapReplyStyle(style: import('@/core/imessage/humanize').ReplyStyle): void;
+  /** 运行中热换语言（模拟 UI 改 locale：命令回执整体换语言）。 */
+  swapLocale(locale: 'zh' | 'en'): void;
 }
 
 type ChannelStateDraft = import('@/core/types/state').ChannelState;
@@ -59,6 +66,7 @@ function makeHarness(
     media?: import('@/core/router/pipeline').PipelineDeps['media'];
     collector?: import('@/core/router/pipeline').PipelineDeps['collector'];
     outbound?: import('@/core/router/pipeline').PipelineDeps['outbound'];
+    commandStatus?: import('@/core/router/pipeline').PipelineDeps['commandStatus'];
   } = {},
 ): Harness {
   let state: ChannelStateDraft = makeChannelState();
@@ -79,7 +87,9 @@ function makeHarness(
     saveState,
   });
   // 拉取脚本：喂入顺序 = 消费顺序（错误/数据交替可精确编排）
-  const fetchPlan: Array<{ kind: 'rows'; rows: ChatDbRow[] } | { kind: 'error'; err: Error }> = [];
+  const fetchPlan: Array<
+    { kind: 'rows'; rows: ChatDbRow[]; beforeFetch?: () => void } | { kind: 'error'; err: Error }
+  > = [];
   const sleeps: number[] = [];
   const fetchCursors: number[] = [];
   const logLines: Harness['logLines'] = [];
@@ -101,13 +111,10 @@ function makeHarness(
   const deps = {
     fetchRows: (cursor: number, _limit: number) => {
       fetchCursors.push(cursor);
-      // 脚本耗尽 = 真正 idle（所有消息处理完后的空拉）→ 停机。
-      // 打字延迟期间不会拉取，不会误停。
-      if (fetchPlan.length === 0) {
-        controllerAbort();
-      }
+      // 脚本耗尽 = 真正 idle → 返回空批；停机由 run() 的 onIdle 发起
       const step = fetchPlan.shift();
       if (step?.kind === 'error') throw step.err;
+      if (step?.kind === 'rows') step.beforeFetch?.();
       return step?.kind === 'rows' ? step.rows : [];
     },
     currentMaxRowId: () => maxRowId,
@@ -118,15 +125,15 @@ function makeHarness(
     sessionSwitchedText: SWITCHED_TEXT,
     replyUnavailableText: UNAVAILABLE_TEXT,
     fileFailedNotice: (name: string) => `[file-failed] ${name}`,
+    t: makeT('zh'),
     loadState: () => state,
     saveState,
     log,
     ...(over.media === undefined ? {} : { media: over.media }),
     ...(over.collector === undefined ? {} : { collector: over.collector }),
     ...(over.outbound === undefined ? {} : { outbound: over.outbound }),
+    ...(over.commandStatus === undefined ? {} : { commandStatus: over.commandStatus }),
   } as Parameters<typeof runPipeline>[0];
-  // fetchRows 的停机信号由 run 每次注入（独立的 abort 信号 = 独立进程生命周期）
-  let controllerAbort: () => void = () => {};
 
   return {
     port,
@@ -152,8 +159,11 @@ function makeHarness(
       (deps as { replyStyle: () => import('@/core/imessage/humanize').ReplyStyle }).replyStyle =
         () => style;
     },
-    feed(rows) {
-      fetchPlan.push({ kind: 'rows', rows });
+    swapLocale: (locale) => {
+      (deps as { t: TFunction }).t = makeT(locale);
+    },
+    feed(rows, beforeFetch) {
+      fetchPlan.push({ kind: 'rows', rows, beforeFetch });
     },
     feedFetchError(err) {
       fetchPlan.push({ kind: 'error', err });
@@ -162,16 +172,20 @@ function makeHarness(
       state = fn(state);
     },
     run: (overrides: Partial<PipelineOptions> = {}) => {
-      // 一次 run = 一次进程生命周期：独立的 abort 信号（idle 停机不污染下一次）
+      // 一次 run = 一次进程生命周期：独立的 abort 信号（idle 停机不污染下一次）。
+      // 停机时机 = pipeline 报告空闲（空批且无在途任务），不在 fetch 里掐
       const controller = new AbortController();
-      controllerAbort = () => controller.abort(new Error('idle-stop'));
       return runPipeline(deps, {
         signal: controller.signal,
         intervalMs: 10,
         sleep: async (ms, sig) => {
           sleeps.push(ms);
           if (sig?.aborted) throw sig.reason ?? new Error('aborted');
+          // 让出一个宏任务：后台任务靠事件循环推进；纯微任务空转会饿死真 timer
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (sig?.aborted) throw sig.reason ?? new Error('aborted');
         },
+        onIdle: () => controller.abort(new Error('idle-stop')),
         ...overrides, // 传 sleep: undefined 可显式切回 runPipeline 内联的默认实现
       });
     },
@@ -340,14 +354,18 @@ describe('pipeline · hot config swap', () => {
 
   it('enforces a swapped allowlist mid-run without restart', async () => {
     const h = makeHarness();
-    // 第一批：老白名单内的号 → 放行；ask 完成时热换白名单（只剩陌生号）
+    // 第一批：老白名单内的号 → 放行；第二批拉取前热换白名单（只剩陌生号）——
+    // 并发后不能靠「上一条 ask 完成时」制造时机（门卫在拉取当拍就评估）
     h.feed([R5({ text: 'first' })]);
     // 第二批：陌生号（已换入）→ 放行；老号（被换出）→ 拒绝
-    h.feed([
-      makeRow({ rowid: 6, guid: 'm6', text: 'stranger', ...STRANGER }),
-      makeRow({ rowid: 7, guid: 'm7', text: 'old number' }),
-    ]);
-    h.port.queueAsk({ chunks: ['a1'], onEnd: () => h.swapPolicy(['+8613900000000']) });
+    h.feed(
+      [
+        makeRow({ rowid: 6, guid: 'm6', text: 'stranger', ...STRANGER }),
+        makeRow({ rowid: 7, guid: 'm7', text: 'old number' }),
+      ],
+      () => h.swapPolicy(['+8613900000000']),
+    );
+    h.port.queueAsk({ chunks: ['a1'] });
     h.port.queueAsk({ chunks: ['a2'] }); // m6 的回复
 
     await h.run();
@@ -363,9 +381,7 @@ describe('pipeline · hot config swap', () => {
   it('uses the swapped reply-unavailable text when retries exhaust', async () => {
     const h = makeHarness();
     const NEW_TEXT = 'swapped unavailable text';
-    // 同一条消息重拉三次（重试预算 3）：第一次失败时就热换文案
-    h.feed([R5()]);
-    h.feed([R5()]);
+    // 同一条消息任务内重试三次（预算 3）：第一次失败时就热换文案
     h.feed([R5()]);
     for (let i = 0; i < 3; i += 1) {
       h.port.queueAsk({
@@ -445,27 +461,27 @@ describe('pipeline · reply style', () => {
 // 崩溃 / 重启恢复（两次 run = 重启）
 // ---------------------------------------------------------------------------
 
-describe('pipeline · ask failure retries after restart', () => {
-  it('leaves the cursor in place and unmarks, then succeeds on the next run', async () => {
+describe('pipeline · ask failure retries inside the task (M8 step B)', () => {
+  it('retries without re-fetching, then succeeds: the claim is final after the first try', async () => {
     const h = makeHarness();
     h.feed([R5()]);
     h.port.queueAsk({ chunks: [], failWith: new Error('dsh timeout') });
-
-    // 第一次生命周期：ask 失败 → retry → 本批中断 → idle 停机
-    const first = await h.run();
-    expect(first).toEqual({ reason: 'aborted', processed: 0 });
-    expect(h.state().cursor).toBe(4); // cursor 停在原地 → 重启后能重拉
-    expect(h.state().seenIds).toEqual([]); // unmark：账本已释放
-    expect(h.sender.sent).toHaveLength(0);
-
-    // 第二次生命周期（重启）：重拉同一条，成功
-    h.feed([R5()]);
+    h.port.queueAsk({ chunks: [], failWith: new Error('dsh timeout') });
     h.port.queueAsk({ chunks: ['好了'] });
-    const second = await h.run();
-    expect(second).toEqual({ reason: 'aborted', processed: 1 });
+
+    const result = await h.run();
+
+    // 一次认领、三次 ask、一次回复；cursor 与账本在首次 claim 即终态
+    expect(result).toEqual({ reason: 'aborted', processed: 1 });
+    expect(h.port.askCalls).toHaveLength(3);
     expect(h.sender.sent).toEqual([{ kind: 'text', address: '+8613800000000', text: '好了' }]);
     expect(h.state().cursor).toBe(5);
-    expect(h.port.askCalls).toHaveLength(2); // 总共问过两次（1 失败 + 1 成功）
+    expect(h.state().seenIds).toEqual(['m5']);
+    // 重试在任务内进行：首次拉取之后 row 5 再未出现（cursor 已推进）
+    expect(h.fetchCursors.slice(1).every((c) => c >= 5)).toBe(true);
+    // 两次失败各留痕，带 attempt 序号
+    const failed = h.logLines.filter((l) => l.event === 'pipeline.message-failed');
+    expect(failed.map((l) => l.fields?.['attempt'])).toEqual([1, 2]);
   });
 });
 
@@ -487,6 +503,23 @@ describe('pipeline · send failure swallows (no retry, no duplicate)', () => {
 });
 
 describe('pipeline · permission loss stops the loop', () => {
+  it('stops without asking when the archived-rebind notice hits a permission error', async () => {
+    const h = makeHarness();
+    h.feed([R5()]);
+    await h.run(); // 第一次：建立绑定
+    const bound = h.state().sessions['+8613800000000']!;
+    h.port.statuses.set(bound.sessionId, 'archived'); // 会话被归档
+    h.sender.sent.length = 0;
+    h.sender.failNextSystem(permissionErr());
+    h.feed([makeRow({ rowid: 6, guid: 'm6', text: '还在吗' })]);
+
+    const result = await h.run();
+
+    // 告知撞权限 = ask 阶段的权限错误：停机、不重试、不走到 ask
+    expect(result).toEqual({ reason: 'permission-stopped', processed: 1 });
+    expect(h.port.askCalls).toHaveLength(1); // 只有 m5 那一次
+    expect(h.state()).toMatchObject({ cursor: 6, seenIds: ['m6', 'm5'] });
+  });
   it('persists state cleanly and reports permission-stopped', async () => {
     const h = makeHarness();
     h.feed([R5()]);
@@ -520,17 +553,19 @@ describe('pipeline · gate rejections', () => {
     expect(h.state().seenIds).toEqual([]);
   });
 
-  it('resumes a crashed claim via already-seen (cursor catch-up)', async () => {
+  it('treats already-seen as defense in depth: cursor catch-up, nothing else', async () => {
     const h = makeHarness();
-    // 崩溃现场：claim 已落盘（seen 有 m5）但 cursor 没推进
+    // 防御现场：claim 已随 cursor 落盘（M8 起 claim 即推进），正常不会重拉到；
+    // 人为把 cursor 拨回去模拟「已认领行再次出现」
     h.mutate((current) => ({ ...current, seenIds: ['m5'] }));
     h.feed([R5()]);
 
     const result = await h.run();
 
-    expect(result.processed).toBe(1);
+    expect(result.processed).toBe(0); // 跳过不是处理
     expect(h.port.askCalls).toHaveLength(0); // 不再回答
-    expect(h.state().cursor).toBe(5); // cursor 补推进完成终态
+    expect(h.state().cursor).toBe(5); // cursor 补推进，不重复 mark
+    expect(h.state().seenIds).toEqual(['m5']);
   });
 });
 
@@ -634,13 +669,14 @@ describe('pipeline · bookkeeping', () => {
 describe('pipeline · ask retry budget', () => {
   it('retries twice, then swallows with a notification on the third failure', async () => {
     const h = makeHarness();
-    // 单进程长跑模拟：一个 run 内连续三批重拉（计数在进程内存里累计）
-    for (let i = 0; i < 3; i++) h.feed([R5()]);
+    // 一个 run 内任务内三连败：前两次重试（间隔 = 轮询间隔），第三次吞 + 告知
+    h.feed([R5()]);
     for (let i = 0; i < 3; i++) {
       h.port.queueAsk({ chunks: [], failWith: new Error('dsh down') });
     }
-    const result = await h.run(); // 三连败：前两次重试，第三次吞 + 告知
+    const result = await h.run();
     expect(result).toEqual({ reason: 'aborted', processed: 1 });
+    expect(h.port.askCalls).toHaveLength(3);
     expect(h.state().cursor).toBe(5); // 通道解堵
     expect(h.state().seenIds).toEqual(['m5']);
     expect(h.sender.sent).toEqual([
@@ -660,7 +696,7 @@ describe('pipeline · ask retry budget', () => {
 
   it('keeps the swallowed state when the notification itself fails', async () => {
     const h = makeHarness();
-    for (let i = 0; i < 3; i++) h.feed([R5()]);
+    h.feed([R5()]);
     for (let i = 0; i < 3; i++) {
       h.port.queueAsk({ chunks: [], failWith: new Error('dsh down') });
     }
@@ -676,7 +712,7 @@ describe('pipeline · ask retry budget', () => {
 
   it('stops with permission-stopped if the notification hits a permission error', async () => {
     const h = makeHarness();
-    for (let i = 0; i < 3; i++) h.feed([R5()]);
+    h.feed([R5()]);
     for (let i = 0; i < 3; i++) {
       h.port.queueAsk({ chunks: [], failWith: new Error('dsh down') });
     }
@@ -687,19 +723,19 @@ describe('pipeline · ask retry budget', () => {
     expect(h.state().seenIds).toEqual(['m5']);
   });
 
-  it('resets the budget per message (success clears the counter)', async () => {
+  it('gives each message a fresh retry budget (no counter leaks across messages)', async () => {
     const h = makeHarness();
-    // 单进程内五批：m5 先败后成；m6 连续三败（计数不继承 m5 的那 1 败）
-    h.feed([R5()]);
+    // 同一 run：m5 先败后成；m6 连续三败（预算不继承 m5 的那 1 败）
+    h.feed([R5(), makeRow({ rowid: 6, guid: 'm6' })]);
     h.port.queueAsk({ chunks: [], failWith: new Error('flaky') }); // m5 第 1 败
-    h.feed([R5()]);
-    h.port.queueAsk({ chunks: ['好了'] }); // m5 成（计数清）
+    h.port.queueAsk({ chunks: ['好了'] }); // m5 成
     for (let i = 0; i < 3; i++) {
-      h.feed([makeRow({ rowid: 6, guid: 'm6' })]);
-      h.port.queueAsk({ chunks: [], failWith: new Error('dsh down') });
+      h.port.queueAsk({ chunks: [], failWith: new Error('dsh down') }); // m6 三败
     }
     const result = await h.run();
     expect(result.processed).toBe(2); // m5 答 + m6 吞
+    expect(h.port.askCalls).toHaveLength(5);
+    expect(h.sender.sent.map((s) => s.text)).toEqual(['好了', UNAVAILABLE_TEXT]);
     expect(h.state().cursor).toBe(6);
     expect(h.state().seenIds).toEqual(['m6', 'm5']);
   });
@@ -724,10 +760,10 @@ describe('pipeline · crash recovery matrix', () => {
     h.sender.sent.length = 0;
     h.port.askCalls.length = 0;
 
-    // 生命周期 2（重启）：重拉 m5 → already-seen → 只补推 cursor
+    // 生命周期 2（重启）：重拉 m5 → already-seen → 只补推 cursor（跳过不计处理数）
     h.feed([R5()]);
     const second = await h.run();
-    expect(second.processed).toBe(1);
+    expect(second.processed).toBe(0);
     expect(h.sender.sent).toHaveLength(0); // 不再回复
     expect(h.port.askCalls).toHaveLength(0); // 不再问
     expect(h.state().cursor).toBe(5);
@@ -770,17 +806,20 @@ describe('pipeline · crash recovery matrix', () => {
     expect(h.state().seenIds).toEqual(['m5']);
   });
 
-  it('crash between claim and ask: the message is swallowed exactly once, ledger stays consistent', async () => {
+  it('crash between claim and ask: the row is never fetched again (at-most-once window)', async () => {
     const h = makeHarness();
-    // 生命周期 1：claim 已落盘，ask 未发生即崩溃（无 ask 脚本也行——直接断电式）
-    h.mutate((s) => ({ ...s, cursor: 4, seenIds: ['m5'] }));
+    // 崩溃现场 = claim 的落盘终态（M8 起 claim 即推进 cursor 与账本）：ask 尚未发生
+    h.mutate((s) => ({ ...s, cursor: 5, seenIds: ['m5'] }));
 
-    // 生命周期 2：重拉 → already-seen 终态补推 → 不问不答（at-most-once 窗口）
-    h.feed([R5()]);
+    // 生命周期 2：从 5 之后拉取 → row 5 不再出现 → 不问不答（吞一次，不重）
+    h.feed([makeRow({ rowid: 6, guid: 'm6', text: '后来的消息' })]);
+    h.port.queueAsk({ chunks: ['只回新的'] });
     const result = await h.run();
     expect(result.processed).toBe(1);
-    expect(h.port.askCalls).toHaveLength(0);
-    expect(h.state()).toMatchObject({ cursor: 5, seenIds: ['m5'] });
+    expect(h.fetchCursors.every((c) => c >= 5)).toBe(true);
+    expect(h.port.askCalls.map((a) => a.prompt)).toEqual(['后来的消息']);
+    expect(h.sender.sent.map((s) => s.text)).toEqual(['只回新的']);
+    expect(h.state()).toMatchObject({ cursor: 6, seenIds: ['m6', 'm5'] });
   });
 });
 
@@ -823,11 +862,17 @@ describe('pipeline · edge coverage', () => {
     const controller = new AbortController();
     // 在等待窗口内 abort（5ms < 50ms，定时器到期序确定）：命中默认 sleep 的
     // abort 监听路径（清 timer + reject）→ catch 转成 aborted 停机。
-    // 注：不能用 harness 的 idle-stop（它在 fetch 时机 abort，此时 sleep
-    // 尚未挂监听，事后监听不会补发 → 循环顶 throw 变 reject 而非 aborted）
+    // 注：不能用 harness 的 idle-stop（onIdle 在空批当拍就 abort，此时 sleep
+    // 尚未挂监听，事后监听不会补发 → 等满 intervalMs 才在循环顶停机，
+    // 打不到默认 sleep 的 abort 监听路径）
     setTimeout(() => controller.abort(new Error('idle-stop')), 5);
 
-    const result = await h.run({ signal: controller.signal, intervalMs: 50, sleep: undefined });
+    const result = await h.run({
+      signal: controller.signal,
+      intervalMs: 50,
+      sleep: undefined,
+      onIdle: undefined,
+    });
 
     expect(result).toEqual({ reason: 'aborted', processed: 0 });
     expect(h.sleeps).toHaveLength(0); // 假 sleep 完全未介入
@@ -1432,5 +1477,721 @@ describe('runPipeline · quoted replies', () => {
     expect(h.port.askCalls[0]!.prompt).toBe(
       '> 引用了对方之前发的消息：被引用的原话\n这条原话什么意思',
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 并发（M8 Step B：轮询永不等待处理；per-key 串行、异 key 并行；停机先排空）
+// ---------------------------------------------------------------------------
+
+function deferred(): { readonly promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+/** 让出 n 个宏任务：推进后台任务与轮询循环（不引入真 timer）。 */
+async function flush(rounds = 30): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) await new Promise<void>((r) => setImmediate(r));
+}
+
+const STRANGER_KEY = '+8613900000000';
+const strangerRow = (text: string) =>
+  makeRow({
+    rowid: 6,
+    guid: 'm6',
+    text,
+    ...{ handleText: STRANGER_KEY, chatGuid: `iMessage;-;${STRANGER_KEY}` },
+  });
+const BOTH = ['+8613800000000', STRANGER_KEY];
+
+describe('pipeline · concurrency (M8 step B)', () => {
+  it("does not let one conversation's long answer block another", async () => {
+    const h = makeHarness();
+    h.swapPolicy(BOTH);
+    const gate = deferred();
+    h.feed([R5({ text: '长问题' }), strangerRow('短问题')]);
+    h.port.queueAsk({ chunks: ['长答'], gate: gate.promise });
+    h.port.queueAsk({ chunks: ['短答'] });
+
+    const run = h.run();
+    await flush();
+    // A 的 ask 还在等模型首字；B 已经完整回复；两条都已认领
+    expect(h.sender.sent.map((s) => s.text)).toEqual(['短答']);
+    expect(h.state().cursor).toBe(6);
+
+    gate.resolve();
+    expect(await run).toEqual({ reason: 'aborted', processed: 2 });
+    expect(h.sender.sent.map((s) => s.text)).toEqual(['短答', '长答']);
+  });
+
+  it('processes messages from the same conversation strictly in order', async () => {
+    const h = makeHarness();
+    const gate = deferred();
+    h.feed([R5({ text: '先问' }), makeRow({ rowid: 6, guid: 'm6', text: '后问' })]);
+    h.port.queueAsk({ chunks: ['先答'], gate: gate.promise });
+    h.port.queueAsk({ chunks: ['后答'] });
+
+    const run = h.run();
+    await flush();
+    // 第一条还卡在模型：第二条已认领（cursor 推进）但 ask 尚未发出
+    expect(h.state().cursor).toBe(6);
+    expect(h.port.askCalls.map((a) => a.prompt)).toEqual(['先问']);
+
+    gate.resolve();
+    await run;
+    expect(h.port.askCalls.map((a) => a.prompt)).toEqual(['先问', '后问']);
+    expect(h.sender.sent.map((s) => s.text)).toEqual(['先答', '后答']);
+  });
+
+  it('keeps polling while a task is in flight (the loop never awaits processing)', async () => {
+    const h = makeHarness();
+    const gate = deferred();
+    h.feed([R5()]);
+    h.port.queueAsk({ chunks: ['答'], gate: gate.promise });
+
+    const run = h.run();
+    await flush();
+    // 认领即推进；任务在途期间循环照常拉取（每次空批等一个轮询间隔）
+    expect(h.state().cursor).toBe(5);
+    expect(h.fetchCursors.length).toBeGreaterThan(3);
+    expect(h.sleeps.filter((ms) => ms === 10).length).toBeGreaterThan(2);
+
+    gate.resolve();
+    expect(await run).toEqual({ reason: 'aborted', processed: 1 });
+  });
+
+  it('drains in-flight tasks before resolving on shutdown', async () => {
+    // 媒体加载不可中断：用它制造「停机时仍在途」的任务（ask 会被 abort 掐断，
+    // media.load 不会）——run 必须等它落地才 resolve
+    const gate = deferred();
+    const h = makeHarness(4, {
+      media: {
+        load: async () => {
+          await gate.promise;
+          return { loaded: [], skipped: [] };
+        },
+      },
+    });
+    h.feed([
+      makeRow({
+        rowid: 5,
+        guid: 'G-IMG',
+        text: '看这张图',
+        attachmentPath: '~/a.heic',
+        attachmentMime: 'image/heic',
+        attachmentName: 'a.heic',
+        attachmentBytes: 100,
+      }),
+    ]);
+    const controller = new AbortController();
+    const run = h.run({ signal: controller.signal, onIdle: undefined });
+    await flush();
+    controller.abort(new Error('shutdown'));
+    await flush();
+    let settled = false;
+    void run.then(() => {
+      settled = true;
+    });
+    await flush();
+    expect(settled).toBe(false); // 仍在途：不许提前 resolve
+
+    gate.resolve();
+    // 放行后 ask 带着已 abort 的信号立即失败 → 半途而废不计处理数
+    expect(await run).toEqual({ reason: 'aborted', processed: 0 });
+  });
+
+  it('stops the whole channel when a background task hits a permission error', async () => {
+    const h = makeHarness();
+    h.swapPolicy(BOTH);
+    const gate = deferred();
+    h.feed([R5({ text: 'A' }), strangerRow('B')]);
+    h.port.queueAsk({ chunks: ['答A'], gate: gate.promise });
+    h.port.queueAsk({ chunks: ['答B'] });
+    h.sender.failTextAt(0, permissionErr());
+
+    const result = await h.run();
+
+    // B 的发送撞权限 → 停机：A 的在途 ask 被一并收掉，不计处理数
+    expect(result).toEqual({ reason: 'permission-stopped', processed: 1 });
+    expect(h.logLines).toContainEqual(
+      expect.objectContaining({ level: 'error', event: 'pipeline.permission-stopped' }),
+    );
+    gate.resolve();
+  });
+
+  it('counts tasks finished before shutdown and ignores the ones still in flight', async () => {
+    const h = makeHarness();
+    h.swapPolicy(BOTH);
+    const gate = deferred();
+    const controller = new AbortController();
+    h.feed([R5({ text: 'A' }), strangerRow('B')]);
+    h.port.queueAsk({ chunks: ['答A'], gate: gate.promise });
+    h.port.queueAsk({ chunks: ['答B'] });
+
+    const run = h.run({ signal: controller.signal });
+    await flush();
+    expect(h.sender.sent.map((s) => s.text)).toEqual(['答B']);
+    controller.abort(new Error('shutdown'));
+
+    // B 完整走完计 1；A 半途而废不计
+    expect(await run).toEqual({ reason: 'aborted', processed: 1 });
+    gate.resolve();
+  });
+
+  it('runs without an external signal (internal only) and still stops on fetch-exhausted', async () => {
+    const h = makeHarness();
+    for (let i = 0; i < 10; i++) h.feedFetchError(new Error('db gone'));
+
+    const result = await h.run({ signal: undefined, onIdle: undefined });
+
+    expect(result).toEqual({ reason: 'fetch-exhausted', processed: 0 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 命令（M8 Step B：/stop /help /status 内联即时；未知名回执；locked 过渡）
+// gate 先于命令；命令同样走 claim；命令消息永不进 AI
+// ---------------------------------------------------------------------------
+
+const ME = '+8613800000000';
+const STOPPED = '已停止';
+const cmd = (rowid: number, text: string) => makeRow({ rowid, guid: `m${rowid}`, text });
+
+describe('pipeline · inline commands (M8 step B)', () => {
+  it('answers /Help inline with the catalog text and never asks the AI', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/Help')]); // 大写 H：iOS 自动大写
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 1 });
+    expect(h.sender.sent).toEqual([{ kind: 'system', address: ME, text: renderHelp(makeT('zh')) }]);
+    expect(h.port.askCalls).toHaveLength(0);
+    expect(h.state()).toMatchObject({ cursor: 5, seenIds: ['m5'] }); // 命令同样走 claim
+    expect(fieldsOf(h, 'command.received')).toMatchObject({ name: 'help', key: ME });
+    expect(typeof fieldsOf(h, 'command.done')?.['ms']).toBe('number');
+  });
+
+  it('renders inline receipts in the hot-swapped locale', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/help')], () => h.swapLocale('en'));
+
+    await h.run();
+
+    expect(h.sender.sent).toEqual([{ kind: 'system', address: ME, text: renderHelp(makeT('en')) }]);
+  });
+
+  it('answers /status inline with exactly three lines', async () => {
+    const h = makeHarness(4, {
+      commandStatus: async () => ({ model: 'deepseek-chat', preset: 'dafeiyu' }),
+    });
+    h.swapReplyStyle({ chunked: false, maxChunks: 8, delayFactor: 1 });
+    h.feed([cmd(5, '你好')]);
+    h.port.queueAsk({ chunks: ['嗨'] });
+    // 一次拉取失败 = 退避让出一拍：m5 的任务（纯微任务）在此期间跑完
+    h.feedFetchError(new Error('yield one tick'));
+    h.feed([cmd(6, '/status')]);
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 2 });
+    const status = h.sender.sent.find((s) => s.kind === 'system')!;
+    const lines = status.text.split('\n');
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toMatch(/^通道：正常（\d{2}:\d{2} 启动，已处理 1 条）$/);
+    expect(lines[1]).toBe('模型：deepseek-chat');
+    expect(lines[2]).toBe('人设：dafeiyu');
+  });
+
+  it("renders '-' for model and preset when the host exposes no status source", async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/status')]);
+
+    await h.run();
+
+    expect(h.sender.sent[0]?.text.split('\n').slice(1)).toEqual(['模型：-', '人设：-']);
+  });
+
+  it('survives a throwing status source and still answers /status', async () => {
+    const h = makeHarness(4, {
+      commandStatus: async () => {
+        throw new Error('host service gone');
+      },
+    });
+    h.feed([cmd(5, '/status'), cmd(6, '在吗')]);
+    h.port.queueAsk({ chunks: ['在'] });
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 2 });
+    expect(h.sender.sent[0]?.text.split('\n').slice(1)).toEqual(['模型：-', '人设：-']);
+    expect(h.logLines).toContainEqual(
+      expect.objectContaining({ level: 'warn', event: 'command.status-unavailable' }),
+    );
+  });
+
+  it('answers an unknown slash command with the unknown-command receipt, not the AI', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/xyz')]);
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 1 });
+    expect(h.sender.sent).toEqual([{ kind: 'system', address: ME, text: '不认识的命令：/xyz' }]);
+    expect(h.port.askCalls).toHaveLength(0);
+  });
+
+  it('never writes an unknown command name into the log (privacy)', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/mysecrettoken')]);
+
+    await h.run();
+
+    expect(h.sender.sent[0]?.text).toBe('不认识的命令：/mysecrettoken'); // 回执给本人
+    expect(JSON.stringify(h.logLines)).not.toContain('mysecrettoken'); // 日志只记 unknown
+    expect(fieldsOf(h, 'command.received')).toMatchObject({ name: 'unknown', key: ME });
+  });
+
+  it('ignores commands from non-allowlisted senders (gate runs before dispatch)', async () => {
+    const h = makeHarness();
+    h.feed([
+      makeRow({
+        rowid: 5,
+        guid: 'm5',
+        text: '/help',
+        ...{ handleText: STRANGER_KEY, chatGuid: `iMessage;-;${STRANGER_KEY}` },
+      }),
+    ]);
+
+    const result = await h.run();
+
+    expect(result.processed).toBe(0);
+    expect(h.sender.sent).toHaveLength(0);
+    expect(h.port.askCalls).toHaveLength(0);
+    expect(fieldsOf(h, 'pipeline.message-skipped')).toMatchObject({ reason: 'not-allowlisted' });
+    expect(h.logLines.some((l) => l.event === 'command.received')).toBe(false);
+  });
+
+  it('sends command-looking text with attachments to the AI (attachments are never intercepted)', async () => {
+    const h = makeHarness();
+    h.feed([
+      makeRow({
+        rowid: 5,
+        guid: 'm5',
+        text: '/new',
+        attachmentPath: '~/a.heic',
+        attachmentMime: 'image/heic',
+        attachmentName: 'a.heic',
+        attachmentBytes: 100,
+      }),
+      makeRow({
+        rowid: 6,
+        guid: 'm6',
+        text: '/status',
+        threadOriginatorGuid: 'GUID-Q',
+        quotedRowId: 9,
+        quotedFromMe: 0,
+        quotedText: '被引用的原话',
+        quotedAttachmentPath: '~/q.heic',
+        quotedAttachmentMime: 'image/heic',
+      }),
+    ]);
+    h.port.queueAsk({ chunks: ['看到了图'] });
+    h.port.queueAsk({ chunks: ['看到了引用'] });
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 2 });
+    // 未装 media：文本回退 = 原文；两条都进了 AI，没有任何命令回执
+    expect(h.port.askCalls.map((a) => a.prompt)).toEqual([
+      '/new',
+      '> 引用了对方之前发的消息：被引用的原话\n/status',
+    ]);
+    expect(h.sender.sent.filter((s) => s.kind === 'system')).toHaveLength(0);
+  });
+
+  it('swallows a failed inline receipt and keeps polling', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/help'), cmd(6, '在吗')]);
+    h.port.queueAsk({ chunks: ['在'] });
+    h.sender.failNextSystem(new Error('osascript died'));
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 2 });
+    expect(h.logLines).toContainEqual(
+      expect.objectContaining({ level: 'warn', event: 'command.receipt-failed' }),
+    );
+    expect(h.sender.sent).toEqual([{ kind: 'text', address: ME, text: '在' }]);
+  });
+
+  it('stops the channel when an inline receipt hits a permission error', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/help')]);
+    h.sender.failNextSystem(permissionErr());
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'permission-stopped', processed: 1 });
+    expect(h.state()).toMatchObject({ cursor: 5, seenIds: ['m5'] });
+  });
+});
+
+describe('pipeline · /stop (M8 step B)', () => {
+  it('aborts an in-flight ask and acknowledges with "stopped" (never re-asked)', async () => {
+    const h = makeHarness();
+    const gate = deferred();
+    h.feed([cmd(5, '长问题')]);
+    h.port.queueAsk({ chunks: ['长答'], gate: gate.promise });
+    const run = h.run();
+    await flush();
+    expect(h.port.askCalls).toHaveLength(1);
+
+    h.feed([cmd(6, '/Stop')]);
+    await flush();
+    expect(h.sender.sent).toEqual([{ kind: 'system', address: ME, text: STOPPED }]);
+    expect(fieldsOf(h, 'pipeline.message-cancelled')).toMatchObject({
+      guid: 'm5',
+      key: ME,
+      phase: 'ask',
+    });
+
+    gate.resolve();
+    // 被叫停的那条算处理完（用户自己叫停）；不重问、不通知
+    expect(await run).toEqual({ reason: 'aborted', processed: 2 });
+    expect(h.port.askCalls).toHaveLength(1);
+    expect(h.logLines.filter((l) => l.event === 'pipeline.ask-start')).toHaveLength(1);
+    expect(h.logLines.some((l) => l.event === 'pipeline.retry-exhausted')).toBe(false);
+    expect(h.sender.sent.filter((s) => s.kind === 'text')).toHaveLength(0);
+  });
+
+  it('lets a reply that is already going out finish ("already going out")', async () => {
+    const h = makeHarness();
+    const gate = deferred();
+    h.feed([cmd(5, '问')]);
+    h.port.queueAsk({ chunks: ['答'] });
+    h.sender.holdTextAt(0, gate.promise); // sendText 在途：osascript 还没返回
+    const run = h.run();
+    await flush();
+    expect(h.sender.sent).toHaveLength(0);
+
+    h.feed([cmd(6, '/stop')]);
+    await flush();
+    expect(h.sender.sent).toEqual([{ kind: 'system', address: ME, text: '回复已经在发了' }]);
+
+    gate.resolve();
+    expect(await run).toEqual({ reason: 'aborted', processed: 2 });
+    expect(h.sender.sent.filter((s) => s.kind === 'text')).toEqual([
+      { kind: 'text', address: ME, text: '答' },
+    ]);
+    expect(h.logLines.some((l) => l.event === 'pipeline.message-cancelled')).toBe(false);
+  });
+
+  it('answers "nothing is running" when the conversation has no task', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/stop')]);
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 1 });
+    expect(h.sender.sent).toEqual([{ kind: 'system', address: ME, text: '没有在跑的任务' }]);
+    expect(h.port.askCalls).toHaveLength(0);
+  });
+
+  it('targets the head of the queue: the running answer is cancelled, the queued one proceeds', async () => {
+    const h = makeHarness();
+    const gate = deferred();
+    h.feed([cmd(5, '先问'), cmd(6, '后问')]);
+    h.port.queueAsk({ chunks: ['先答'], gate: gate.promise });
+    h.port.queueAsk({ chunks: ['后答'] });
+    const run = h.run();
+    await flush();
+    expect(h.port.askCalls.map((a) => a.prompt)).toEqual(['先问']); // 后问在排队
+
+    h.feed([cmd(7, '/stop')]);
+    await flush();
+    expect(h.sender.sent.filter((s) => s.kind === 'system')).toEqual([
+      { kind: 'system', address: ME, text: STOPPED },
+    ]);
+
+    // 队首被取消后锁即释放：排队的「后问」不用等 gate 就接着回答
+    gate.resolve();
+    await run;
+    expect(h.port.askCalls.map((a) => a.prompt)).toEqual(['先问', '后问']);
+    expect(h.sender.sent.filter((s) => s.kind === 'text').map((s) => s.text)).toEqual(['后答']);
+    expect(fieldsOf(h, 'pipeline.message-cancelled')).toMatchObject({ guid: 'm5' });
+  });
+
+  it('cancels the head task even before it starts (same batch as /stop)', async () => {
+    const h = makeHarness();
+    // 同一批：两条问题入队后 /stop 才被处理——此时队首任务尚未启动（phase queued）
+    h.feed([cmd(5, '先问'), cmd(6, '后问'), cmd(7, '/stop')]);
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 3 });
+    expect(h.port.askCalls.map((a) => a.prompt)).toEqual(['后问']); // 先问没问就停了
+    expect(h.sender.sent.map((s) => s.text)).toEqual([STOPPED, '(fake)']);
+    expect(fieldsOf(h, 'pipeline.message-cancelled')).toMatchObject({ guid: 'm5' });
+  });
+
+  it('cancels a task waiting between retries: no re-ask, no notification', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '问')]);
+    h.port.queueAsk({ chunks: [], failWith: new Error('dsh flaky') });
+    // 确定性交错：任务进入重试间隙（打出 message-failed 后的第一次 sleep）时
+    // 才放出 /stop，并把这次间隙挂起到 /stop 处理完为止
+    const hold = deferred();
+    let injected = false;
+    const run = h.run({
+      sleep: async (ms, sig) => {
+        h.sleeps.push(ms);
+        if (!injected && h.logLines.some((l) => l.event === 'pipeline.message-failed')) {
+          injected = true;
+          h.feed([cmd(6, '/stop')]);
+          await hold.promise;
+        }
+        if (sig?.aborted) throw sig.reason ?? new Error('aborted');
+        await new Promise<void>((r) => setImmediate(r));
+        if (sig?.aborted) throw sig.reason ?? new Error('aborted');
+      },
+    });
+    await flush();
+    expect(injected).toBe(true);
+    expect(h.sender.sent).toEqual([{ kind: 'system', address: ME, text: STOPPED }]);
+
+    hold.resolve();
+    expect(await run).toEqual({ reason: 'aborted', processed: 2 });
+    expect(h.port.askCalls).toHaveLength(1); // 第一次失败后不再重问
+    expect(h.logLines.some((l) => l.event === 'pipeline.retry-exhausted')).toBe(false);
+    expect(h.sender.sent).toHaveLength(1); // 没有「稍后再问」通知
+    expect(fieldsOf(h, 'pipeline.message-cancelled')).toMatchObject({ guid: 'm5' });
+  });
+});
+
+describe('pipeline · command receipts under failure and shutdown (M8 step B)', () => {
+  it('swallows a failed not-ready receipt for a locked command', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/new')]);
+    h.sender.failNextSystem(new Error('osascript died'));
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 1 });
+    expect(h.logLines).toContainEqual(
+      expect.objectContaining({ level: 'warn', event: 'command.receipt-failed' }),
+    );
+    expect(h.port.askCalls).toHaveLength(0);
+  });
+
+  it('stops the channel when a locked command receipt hits a permission error', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/compact')]);
+    h.sender.failNextSystem(permissionErr());
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'permission-stopped', processed: 1 });
+  });
+
+  it('stops claiming the rest of the batch when shutdown lands during an inline receipt', async () => {
+    const h = makeHarness();
+    const gate = deferred();
+    const controller = new AbortController();
+    h.feed([cmd(5, '/help'), cmd(6, '在吗')]); // 在吗 排在回执之后，尚未认领
+    h.sender.holdSystemAt(0, gate.promise);
+    const run = h.run({ signal: controller.signal });
+    await flush();
+    controller.abort(new Error('shutdown'));
+    gate.resolve();
+
+    // 回执之后才发现停机：本批余下行不认领（重启后照常处理），不计处理数
+    expect(await run).toEqual({ reason: 'aborted', processed: 1 });
+    expect(h.state()).toMatchObject({ cursor: 5, seenIds: ['m5'] });
+    expect(h.port.askCalls).toHaveLength(0);
+  });
+
+  it('reports permission-stopped when a background task loses permission while an inline receipt is in flight', async () => {
+    const h = makeHarness();
+    const gate = deferred();
+    h.feed([cmd(5, '问'), cmd(6, '/help')]);
+    h.sender.failTextAt(0, permissionErr()); // 问 的回复发不出去 → 后台任务停机
+    h.sender.holdSystemAt(0, gate.promise); // /help 回执在途
+    const run = h.run();
+    await flush();
+    gate.resolve();
+
+    // 回执放行后循环看到内部停机：以 permission-stopped 收尾，两条都算处理完
+    expect(await run).toEqual({ reason: 'permission-stopped', processed: 2 });
+    expect(h.sender.sent).toEqual([{ kind: 'system', address: ME, text: renderHelp(makeT('zh')) }]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M8 Step C · /new /compact 真实执行（locked：等在途回答发完再动手）
+// ---------------------------------------------------------------------------
+
+const NEW_DONE = '已开启新会话（旧会话已归档）';
+const NEW_FAILED = '开新会话失败，稍后再试';
+const systemTexts = (h: Harness) =>
+  h.sender.sent.flatMap((s) => (s.kind === 'system' ? [s.text] : []));
+
+describe('pipeline · /new (M8 step C)', () => {
+  it('archives the current session, binds a fresh one and acknowledges; later messages use it', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '你好'), cmd(6, '/new'), cmd(7, '再见')]);
+    h.port.queueAsk({ chunks: ['你也好'] });
+    h.port.queueAsk({ chunks: ['再见'] });
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 3 });
+    expect(h.port.archiveCalls).toEqual([asSessionId('dsh-1')]);
+    expect(h.port.askCalls.map((a) => a.sessionId)).toEqual(['dsh-1', 'dsh-2']);
+    expect(systemTexts(h)).toEqual([NEW_DONE]);
+    expect(fieldsOf(h, 'command.done')).toMatchObject({ name: 'new' });
+  });
+
+  it('reports failure and keeps the binding when archiving fails', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '你好'), cmd(6, '/new'), cmd(7, '还在吗')]);
+    h.port.queueAsk({ chunks: ['在'] });
+    h.port.queueAsk({ chunks: ['在的'] });
+    h.port.failNextArchive(new Error('disk full'));
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 3 });
+    expect(systemTexts(h)).toEqual([NEW_FAILED]);
+    expect(fieldsOf(h, 'command.failed')).toMatchObject({ name: 'new', error: 'disk full' });
+    // 归档没成功：绑定未动，后续消息仍进原会话
+    expect(h.port.askCalls.map((a) => a.sessionId)).toEqual(['dsh-1', 'dsh-1']);
+  });
+
+  it('reports failure when the new session cannot be created; the archived binding rebinds lazily', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '你好'), cmd(6, '/new'), cmd(7, '还在吗')]);
+    // 上膛时机 = 首条消息回答完（dsh-1 已建、/new 尚未开始；非空批后循环
+    // 立刻拉下一批，所以不能用 beforeFetch 钩子）
+    h.port.queueAsk({
+      chunks: ['在'],
+      onEnd: () => h.port.failNextCreate(new Error('host down')),
+    });
+    h.port.queueAsk({ chunks: ['在的'] });
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 3 });
+    expect(systemTexts(h)).toEqual([NEW_FAILED, SWITCHED_TEXT]);
+    expect(h.port.askCalls.map((a) => a.sessionId)).toEqual(['dsh-1', 'dsh-2']);
+  });
+});
+
+describe('pipeline · /compact (M8 step C)', () => {
+  it('compacts the bound session and acknowledges with the count and token estimate', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '你好'), cmd(6, '/compact')]);
+    h.port.queueAsk({ chunks: ['你好'] });
+    h.port.queueCompact({ outcome: { kind: 'done', seqs: 3, tokens: 1234 } });
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 2 });
+    expect(h.port.compactCalls).toEqual([asSessionId('dsh-1')]);
+    expect(systemTexts(h)).toEqual(['已压缩 3 条较早消息（约 1234 tokens）']);
+    expect(fieldsOf(h, 'command.compact-done')).toMatchObject({ seqs: 3, tokens: 1234 });
+  });
+
+  it('answers nothing to compact when the conversation has no history', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/compact')]);
+
+    await h.run();
+
+    expect(systemTexts(h)).toEqual(['没有可压缩的内容']);
+    expect(h.port.compactCalls).toEqual([asSessionId('dsh-1')]);
+  });
+
+  it('maps busy, failed and unsupported outcomes to their receipts', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/compact'), cmd(6, '/compact'), cmd(7, '/compact')]);
+    h.port.queueCompact({ outcome: { kind: 'busy' } });
+    h.port.queueCompact({ outcome: { kind: 'failed', code: 'summary' } });
+    h.port.queueCompact({ outcome: { kind: 'unsupported' } });
+
+    await h.run();
+
+    expect(systemTexts(h)).toEqual(['正忙，稍后再试', '压缩失败，稍后再试', '当前宿主不支持压缩']);
+    // busy 与失败 code 都留痕（busy 不算失败回执，但排查「为什么没压」要看它）
+    expect(h.logLines.filter((l) => l.event === 'command.compact-failed')).toEqual([
+      { level: 'warn', event: 'command.compact-failed', fields: { key: ME, code: 'busy' } },
+      { level: 'warn', event: 'command.compact-failed', fields: { key: ME, code: 'summary' } },
+    ]);
+  });
+
+  it('reports an unexpected failure and keeps polling', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/compact'), cmd(6, '在吗')]);
+    h.port.queueCompact({ failWith: new Error('boom') });
+    h.port.queueAsk({ chunks: ['在'] });
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 2 });
+    expect(systemTexts(h)).toEqual(['压缩失败，稍后再试']);
+    expect(fieldsOf(h, 'command.failed')).toMatchObject({ name: 'compact', error: 'boom' });
+  });
+
+  it('drains without a receipt when shutdown lands during an in-flight compaction', async () => {
+    const h = makeHarness();
+    const gate = deferred();
+    const controller = new AbortController();
+    h.feed([cmd(5, '/compact')]);
+    h.port.queueCompact({ gate: gate.promise });
+    const run = h.run({ signal: controller.signal });
+    await flush();
+    expect(h.port.compactCalls).toHaveLength(1);
+
+    controller.abort(new Error('shutdown'));
+    gate.resolve();
+
+    // ask 阶段在途被停机打断：不计处理数、不发回执；重启后 /compact 照常处理
+    expect(await run).toEqual({ reason: 'aborted', processed: 0 });
+    expect(systemTexts(h)).toEqual([]);
+    expect(h.logLines.some((l) => l.event === 'command.failed')).toBe(false);
+  });
+
+  it('lets /stop cancel an in-flight compaction', async () => {
+    const h = makeHarness();
+    const gate = deferred();
+    h.feed([cmd(5, '/compact'), cmd(6, '/stop')]);
+    h.port.queueCompact({ gate: gate.promise });
+    const run = h.run();
+    await flush();
+
+    gate.resolve();
+    expect(await run).toEqual({ reason: 'aborted', processed: 2 });
+
+    expect(systemTexts(h)).toEqual(['已停止']);
+    expect(fieldsOf(h, 'pipeline.message-cancelled')).toMatchObject({ phase: 'ask' });
+    expect(h.logLines.some((l) => l.event === 'command.compact-done')).toBe(false);
+  });
+});
+
+describe('pipeline · /status preset display name (M8 step C)', () => {
+  it('awaits the async snapshot (preset name comes from an async resolve)', async () => {
+    const h = makeHarness(4, {
+      commandStatus: async () => ({ model: 'deepseek/chat', preset: '达菲鱼' }),
+    });
+    h.feed([cmd(5, '/status')]);
+
+    await h.run();
+
+    const [clock, ...rest] = systemTexts(h)[0]?.split('\n') ?? [];
+    expect(clock).toMatch(/^通道：正常（\d{2}:\d{2} 启动，已处理 0 条）$/);
+    expect(rest).toEqual(['模型：deepseek/chat', '人设：达菲鱼']);
   });
 });

@@ -57,10 +57,26 @@ tmpdir 暂存纪律 + imessage_send_file 交付工具）、引用回复携带媒
   自证 + 热更闭环；未填/非 iMessage/老宿主降级由单测覆盖——记录见
   `docs/identity-context/plan.md` 验收段
 
-### M8 · 命令与交互打磨
-- slash 命令回执合并为单条气泡（47def401）；/help 全量列命令（eb657c57）
-- 产品定案项：system 路径的 `[dsh] ` 前缀去留（dsh-im 已移除机器人前缀
-  642ad21b；我们当前定案是保留以区分系统消息——需重审）
+### M8 · 命令 → **已完成，真机验收通过**（2026-12-01）
+- 手机上不碰桌面也能「重开、叫停、看状态」：命令集五条
+  `/new` `/stop` `/help` `/compact` `/status`；不区分管理员、不放任何
+  改全局配置的命令；命令消息不进 AI，回执不延时不分段
+- 已落地（`feat/commands`）：命令契约层 parse / catalog / dispatch + 16 条
+  `command.*` 词条；管线并发化（claim 即推进 cursor、per-key 后台任务、
+  停机排空）；`/stop`（三态，只中断 ask 阶段）`/help` `/status` 内联回执，
+  未知名回执；`/new`（归档旧会话 + 换绑 + M7 称呼段发布到新会话）
+  `/compact`（活上下文 `compactNow`，五态回执，`/stop` 可取消）
+- Step D 完成：README「手机上的命令」段、AGENTS 排查表 5 行、真机验收 8 条
+  （6/8 直接通过，2 条单机不可构造走单测）；验收期间修掉两个真机缺陷
+  （`/compact` 的 compaction 服务在预设隔离域、`/new` 会话缺
+  `agent-preset/selected` 记账）
+- 分叉①定案 α：管线并发化——claim 即推进 cursor，per-key 锁后台处理，
+  `/stop` `/help` `/status` 循环内联（原串行管线下一律消息全程阻塞轮询，
+  `/stop` 不可达）；状态机变简，顺带消除多号码 head-of-line blocking
+- 分叉③定案 ε：系统消息 `[dsh]` 前缀全部去除（推翻 M3 定案；回环第一道
+  防线是 `from-me`，`bot-prefix` 过滤保留为第二层）
+- α 终态状态机、五条命令语义与回执文案、探针清单、验收见
+  `docs/commands/plan.md`
 
 ### M9 · 主动关怀（独立产品方向，需单独设计再排期）
 - spontaneous outreach：情绪/动机/安静时段（ac986877）；

@@ -18,7 +18,7 @@ import { startImessageChannel } from '@/host/channel';
 import type { ChannelEnv } from '@/host/channel';
 import { registerStatusRpc } from '@/host/rpc';
 import type { FetchRegistry } from '@/host/rpc';
-import type { DshPortServices } from '@/host/dsh-port';
+import type { DshPortServices, HostCompactionService } from '@/host/dsh-port';
 import type {
   HostAttachmentsService,
   HostSystemPromptService,
@@ -140,6 +140,17 @@ function systemPromptService(ctx: Context): HostSystemPromptService | undefined 
     : undefined;
 }
 
+/** compaction 服务最小面（M8 /compact；无该服务的老宿主返回 undefined =
+ *  回「当前宿主不支持压缩」）。 */
+function compactionService(ctx: Context): HostCompactionService | undefined {
+  const service = (ctx as unknown as { get?(name: string): unknown }).get?.('compaction');
+  if (service === undefined || typeof service !== 'object') return undefined;
+  const candidate = service as { compactNow?: unknown };
+  return typeof candidate.compactNow === 'function'
+    ? (candidate as HostCompactionService)
+    : undefined;
+}
+
 export function apply(ctx: Context, config: Config, overrides: Partial<ChannelEnv> = {}): void {
   // 宿主服务经 inject 提供；类型合并声明在上方 declare module
   const services: DshPortServices = {
@@ -156,6 +167,10 @@ export function apply(ctx: Context, config: Config, overrides: Partial<ChannelEn
     ...(toolsService(ctx) === undefined ? {} : { tools: toolsService(ctx)! }),
     // prompt 组装服务同款动态获取（M7）：老宿主无 = 不注入身份段
     ...(systemPromptService(ctx) === undefined ? {} : { systemPrompt: systemPromptService(ctx)! }),
+    // 压缩服务（M8 /compact）：动态获取且**按调用现取**（取值函数）——真机事实：
+    // compaction-basic 激活晚于本插件，apply 期 ctx.get 还是 undefined；
+    // 老宿主无该服务 = 回「不支持」，聊天不受影响
+    compaction: () => compactionService(ctx),
   };
   const env: ChannelEnv = {
     services,

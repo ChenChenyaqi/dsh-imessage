@@ -105,6 +105,11 @@
 | 文件没发出去 | 有 `artifact.queued`（AI 声明了交付）吗？没有 → 看 `artifact.tool-rejected` 的 `reason`（工具被拒）；有 → 看 `file-sent` 还是 `file-send-failed` / `outbound.stage-failed` 的 `code`；通知文本由系统路径补发 |
 | AI 答非所问（对方明显在引用某条消息） | prompt 里该有引用块（`> 引用了…`）：没引用块 → 看 normalize 是否给了 replyTo（chatdb JOIN 是否命中）；有引用块但 AI 仍答偏 → 模型问题 |
 | AI 不知道对方是谁 / 一直问「你是谁」 | 有没有 `peer.published`？没有 = patch 里 contacts 没写对（键要带 +86 归一化号码，设置页称呼区编辑保存即可）或绑定表为空；有 `named:false` = 称呼未填（AI 会主动问）；设置页改称呼保存 → loader/volatile-update 热更重发 |
+| 命令没反应 / 命令进了 AI | 有 `command.received` 吗？没有 → 看 `pipeline.message-skipped` 的 `reason`（非白名单）或消息不匹配命令（严格无参：`/help me`、带附件的 `/new` 都进 AI）；有 `ask-start` 没 `command.done` = 被当成普通消息 |
+| `/stop` 没停住 | 看回执是哪句：「回复已经在发了」= 已过 ask 阶段（设计如此，不发半截话）；「已停止」后还有同 guid 的 `ask-start` → bug（应为 `message-cancelled` 终态）；没有 `message-cancelled` = 没命中队首 |
+| `/new` 后 AI「失忆」 | 预期：`router.session-archived` → `router.session-created reason:'rebind-command'` → `peer.published` 到新会话；旧会话在 DSH 归档区可恢复。没换成功看 `command.failed {name:'new'}` 的 `error` |
+| `/compact` 回「不支持」/「正忙」 | 不支持 = 宿主无 compaction 服务（`ctx.get('compaction')` 为空）；正忙 / 失败看 `command.compact-failed` 的 `code`（`busy` = 会话不在空闲或有另一轮压缩） |
+| 命令回执没收到 | 有 `command.done` 但没收到 → `command.receipt-failed`（回执发送失败）；`/status` 显示 `-` → `command.status-unavailable`（模型/人设快照抛错，已降级） |
 | 插件没启动 | 有 `channel.started` 吗？没有看 `channel.probe-failed` 的 `disk`/`automation` |
 | 启动配置没生效 | `channel.started` 的 `allowlistCount` / `intervalMs` / `cursor` |
 | 退出时丢消息 | `channel.stop-requested` 紧跟某条 `send-failed … aborted`（定案：不重发） |
@@ -117,10 +122,12 @@
 - 配置热更：`channel.config-updated`（`locale` / `allowlist` / `changed`）——
   UI 改 volatile 配置后立刻可见；重启后与 `channel.started` 的 `allowlist`
   对得上即证明持久化闭环
-- 单条消息链路：`pipeline.fetch`（仅非空批）→ `message-claimed` →
-  `pipeline.media-loaded`（仅有附件的消息）→ `ask-start` →
+- 单条消息链路：`pipeline.fetch`（仅非空批）→ `message-claimed`（M8 起
+  claim 即 cursor 终态，处理在 per-key 后台任务里进行，轮询不等待）→
+  `pipeline.media-loaded`（仅有附件的消息）→ `ask-start`（带 `attempt`）→
   `ask-done` → `reply-sent` → `message-done`；旁支 `message-skipped`、
-  `media-failed`、`image-skipped`、`send-failed`、`message-failed`、
+  `media-failed`、`image-skipped`、`send-failed`、`message-failed`（带
+  `attempt`）、`message-cancelled`（`/stop` 命中在途 ask）、
   `retry-exhausted`、`permission-stopped`
 - 外发附件（M6.2）：`artifact.queued`（交付工具声明，ask 流内）→
   `outbound.staged` → `file-sent`；旁支 `outbound.swept`（仅 deleted>0）、
@@ -128,7 +135,15 @@
   通知自身失败见 `pipeline.notify-failed`；均 at-most-once 不重试）。
   工具被拒不入队：`artifact.tool-rejected`（`reason`——无 agent 语境 /
   非 iMessage 会话 / 参数与限额拒绝，AI 会收到同文案的报错）
-- 会话：`router.session-created`、`router.orphan-session`
+- 会话：`router.session-created`（`reason`：fresh / rebind-archived /
+  rebind-missing / reused / rebind-command）、`router.orphan-session`、
+  `router.session-archived {conversationKey, sessionId}`（`/new` 归档旧会话）
+- 命令（M8）：`command.received {name, key}`（未知名记 `name:'unknown'`——
+  未知名是用户正文）→ `command.done {name, ms}`；`/compact` 成功
+  `command.compact-done {key, seqs, tokens}`；旁支 `command.receipt-failed`
+  （非权限的回执失败）、`command.status-unavailable`、`command.failed
+  {name, key, error}`（`/new` `/compact` 非预期失败）、`command.compact-failed
+  {key, code}`（`busy` 也记）
 - 身份上下文（M7）：`peer.published`（启动全量 / 配置热更（contacts 变化）/
   新会话首绑时，每绑定一条；字段 conversationKey/sessionId/named，
   称呼文本永不入日志；称呼存 profile config 的 contacts 字段，

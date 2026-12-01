@@ -263,7 +263,11 @@ export interface HostCancelOptions {
 
 export interface HostCreateAgentInput {
   /** 官方 CreateAgentOptions.setup：注册表发布前执行（预设组合挂载点）。 */
-  readonly setup?: (agentContext: unknown) => Promise<void>;
+  /** 官方 AgentSetup(agentCtx, agent) 两参；agent 这里只承诺持久记账要用的 session.append。 */
+  readonly setup?: (
+    agentContext: unknown,
+    agent: { readonly session: { append(type: string, data: unknown): unknown } },
+  ) => Promise<void>;
   /** 探针：对已存在的活会话是硬错误（already exists），复用需先 get。
    * 官方类型必填（探针一致：创建必带 sessionId）。 */
   readonly sessionId: HostSessionId;
@@ -320,6 +324,12 @@ export interface HostWorkspaceRegistry {
   create(absolutePath: string): Promise<HostWorkspace>;
   /** 探针：可直读的持久归档集；includes 判归档（getSessionStatus 数据源）。 */
   readonly archivedSessionIds: ReadonlyArray<HostSessionId>;
+  /** 源码事实：stopActivity:true 先写归档再请求停工，resolve 即两者都已发生；
+   *  已归档幂等；会话不存在抛 WorkspaceUnknownSessionError。 */
+  archiveSession(
+    sessionId: HostSessionId,
+    options?: { readonly stopActivity?: boolean },
+  ): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------

@@ -31,6 +31,9 @@ import { startImessageChannel } from '@/host/channel';
 import { insertIncomingMessage, SCHEMA_SQL } from '../helpers/chatdb-schema';
 import { makeFakeDshHost } from '../helpers/fake-dsh-api';
 import { makeFakeSender } from '../helpers/fake-sender';
+import { makeT } from '@/core/i18n';
+import { renderHelp } from '@/core/commands/catalog';
+import { DEFAULT_PRESET_ID } from '@/core/types/config';
 
 // ---------------------------------------------------------------------------
 // 测试环境
@@ -82,6 +85,7 @@ function makeEnv(options: EnvOptions = {}) {
   const sink: LogSink = (line) => logLines.push(JSON.parse(line) as Record<string, unknown>);
   const openDbCalls = { count: 0 };
   let db: DatabaseSync | undefined;
+  let nextRowId = 1;
 
   /** 设置/覆盖初始 contacts（start 前调用；热更测试直接走 updateConfig）。 */
   const setContacts = (contacts: Record<string, string>): void => {
@@ -125,10 +129,10 @@ function makeEnv(options: EnvOptions = {}) {
     openDbCalls,
     start,
     setContacts,
-    /** 启动后插一条新消息（首启水位不回放历史——M3 定案）。 */
+    /** 启动后插一条新消息（首启水位不回放历史——M3 定案）；rowid 自增。 */
     insertAfterStart(text: string, guid: string, handleId = '+8613800000000') {
       if (!db) throw new Error('db not open');
-      insertIncomingMessage(db, { rowid: 1, guid, handleId, text });
+      insertIncomingMessage(db, { rowid: nextRowId++, guid, handleId, text });
     },
   };
 }
@@ -653,6 +657,61 @@ describe('plugin manifest · Config schema', () => {
 // ---------------------------------------------------------------------------
 
 /** 轮询断言辅助：直到 predicate 为真或超时。 */
+// ---------------------------------------------------------------------------
+// M8 · 命令（/help /status /stop 内联；locale 热更后回执换语言）
+// ---------------------------------------------------------------------------
+
+describe('channel · commands (M8 step B)', () => {
+  it('answers /Help through the assembled channel without asking the host', async () => {
+    const env = makeEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'pipeline.cursor-initialized'), 1000);
+    env.insertAfterStart('/Help', 'CMD-HELP');
+
+    await waitFor(() => env.sender.sent.length > 0, 5000);
+    await channel.stop();
+
+    expect(env.sender.sent).toEqual([
+      { kind: 'system', address: '+8613800000000', text: renderHelp(makeT('zh')) },
+    ]);
+    expect(env.logLines.some((l) => l.event === 'pipeline.ask-start')).toBe(false);
+    expect(loadState(env.paths.stateFile).seenIds).toContain('CMD-HELP');
+  }, 8000);
+
+  it('answers /status with the host model and the configured preset', async () => {
+    const env = makeEnv();
+    env.host.setModelSelection({ provider: 'deepseek', model: 'deepseek-chat' });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'pipeline.cursor-initialized'), 1000);
+    env.insertAfterStart('/status', 'CMD-STATUS');
+
+    await waitFor(() => env.sender.sent.length > 0, 5000);
+    await channel.stop();
+
+    const lines = env.sender.sent[0]?.text.split('\n') ?? [];
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toMatch(/^通道：正常（\d{2}:\d{2} 启动，已处理 0 条）$/);
+    expect(lines[1]).toBe('模型：deepseek/deepseek-chat');
+    expect(lines[2]).toBe(`人设：${DEFAULT_PRESET_ID}`);
+  }, 8000);
+
+  it('re-renders command receipts after a locale hot swap', async () => {
+    const env = makeEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'pipeline.cursor-initialized'), 1000);
+    env.insertAfterStart('/help', 'CMD-HELP-ZH');
+    await waitFor(() => env.sender.sent.length > 0, 5000);
+
+    channel.updateConfig({ locale: 'en' });
+    env.insertAfterStart('/help', 'CMD-HELP-EN');
+    await waitFor(() => env.sender.sent.length > 1, 5000);
+    await channel.stop();
+
+    expect(env.sender.sent[0]?.text).toBe(renderHelp(makeT('zh')));
+    expect(env.sender.sent[1]?.text).toBe(renderHelp(makeT('en')));
+  }, 8000);
+});
+
 async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
@@ -777,4 +836,92 @@ describe('channel · M7 peer context', () => {
 
     expect(env.host.systemPromptFake.disposed).toContain('dsh-imessage:peer');
   }, 15_000);
+});
+
+// ---------------------------------------------------------------------------
+// M8 Step C · /new /compact 经装配层全链路 + /status 人设显示名
+// ---------------------------------------------------------------------------
+
+describe('channel · /new /compact through the assembled channel (M8 step C)', () => {
+  it('archives the bound session, binds a new one and publishes the peer context to it', async () => {
+    const env = makeEnv();
+    env.setContacts({ '+8613800000000': '小陈' });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'channel.started'), 1000);
+    env.insertAfterStart('你好', 'CMD-HELLO');
+    env.host.scriptReply({ text: '嗨' });
+    await waitFor(() => env.sender.sent.length > 0, 5000);
+    env.insertAfterStart('/new', 'CMD-NEW');
+    await waitFor(() => env.sender.sent.length > 1, 5000);
+    await channel.stop();
+
+    expect(env.sender.sent[1]).toEqual({
+      kind: 'system',
+      address: '+8613800000000',
+      text: '已开启新会话（旧会话已归档）',
+    });
+    expect(env.host.archiveCalls).toHaveLength(1);
+    expect(env.host.log.filter((e) => e.kind === 'agents.create')).toHaveLength(2);
+    const created = env.logLines.filter((l) => l.event === 'router.session-created');
+    expect(created.map((l) => l.reason)).toEqual(['fresh', 'rebind-command']);
+    // 新会话首绑 → M7 称呼段随之发布到新会话（空 state 启动无全量发布；
+    // 两次首绑各一条，第二条的 sessionId = rebind-command 建的那个）
+    const published = env.logLines.filter((l) => l.event === 'peer.published');
+    expect(published.map((l) => l.named)).toEqual([true, true]);
+    expect(published[1]?.sessionId).toBe(created[1]?.sessionId);
+  }, 10000);
+
+  it('compacts the bound session and acknowledges with the host result', async () => {
+    const env = makeEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'pipeline.cursor-initialized'), 1000);
+    env.insertAfterStart('/compact', 'CMD-COMPACT');
+    env.host.scriptCompaction({ seqs: 2, tokens: 50 });
+    await waitFor(() => env.sender.sent.length > 0, 5000);
+    await channel.stop();
+
+    expect(env.sender.sent[0]?.text).toBe('已压缩 2 条较早消息（约 50 tokens）');
+    expect(env.host.compactionFake.calls).toHaveLength(1);
+  }, 8000);
+
+  it('answers unsupported without a compaction service, and picks it up once it activates', async () => {
+    // 真机事实：compaction-basic 激活晚于本插件，服务必须按调用现取——
+    // 通道启动后才「激活」的服务也要能用
+    const env = makeEnv();
+    env.host.compactionFake.dropService();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'pipeline.cursor-initialized'), 1000);
+    env.insertAfterStart('/compact', 'CMD-COMPACT-1');
+    await waitFor(() => env.sender.sent.length > 0, 5000);
+    env.host.compactionFake.restoreService();
+    env.host.scriptCompaction({ seqs: 2, tokens: 50 });
+    env.insertAfterStart('/compact', 'CMD-COMPACT-2');
+    await waitFor(() => env.sender.sent.length > 1, 5000);
+    await channel.stop();
+
+    expect(env.sender.sent.map((s) => s.text)).toEqual([
+      '当前宿主不支持压缩',
+      '已压缩 2 条较早消息（约 50 tokens）',
+    ]);
+    expect(env.host.compactionFake.calls).toHaveLength(1);
+  }, 8000);
+
+  it('shows the preset display name in /status when the preset table has one', async () => {
+    const env = makeEnv({
+      config: {
+        allowlist: ['+8613800000000'],
+        locale: 'zh',
+        intervalMs: 1,
+        agentPreset: 'dafeiyu',
+      },
+    });
+    env.host.setPresetName('dafeiyu', '达菲鱼');
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'pipeline.cursor-initialized'), 1000);
+    env.insertAfterStart('/status', 'CMD-STATUS');
+    await waitFor(() => env.sender.sent.length > 0, 5000);
+    await channel.stop();
+
+    expect(env.sender.sent[0]?.text.split('\n')[2]).toBe('人设：达菲鱼');
+  }, 8000);
 });

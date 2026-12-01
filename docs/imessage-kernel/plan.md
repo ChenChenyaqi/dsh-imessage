@@ -23,9 +23,11 @@
 - AI 路径 `sendText`：原样发送，分段与延迟由 `sendHumanized` 编排。
   pipeline 只调 `sendHumanized`，风格可配置（`ReplyStyle`：分段开关 /
   最大分段数 / 延时系数，默认 `LEGACY_STYLE` = 分段、不封顶、原速）。
-- system 路径 `sendSystem`：无延迟、一次发出、自动加 `[dsh] ` 前缀。
-  前缀常量 `DSH_PREFIX` 与 normalize 的回环过滤共用（单一事实来源）。
-  消费方是 pipeline 的 i18n 系统词条（会话切换告知、回复不可用告知）。
+- system 路径 `sendSystem`：无延迟、一次发出、不加前缀（M8 分叉③
+  定案 ε，2026-11-26 推翻 M3 前缀定案；回环主防线是 `from-me`，
+  normalize 的 `bot-prefix` 过滤保留为防御深度）。
+  消费方是 pipeline 的 i18n 系统词条（会话切换告知、回复不可用告知）、
+  M8 起还有命令回执。
 
 ### macOS 依赖全部可注入（CI/Linux 可跑）
 
@@ -63,7 +65,8 @@
 ### normalize：防循环与跳过语义
 
 - 跳过原因枚举：`from-me`（SQL 已滤，防御性再滤）/ `bot-prefix`
-  （`[dsh]` 回环）/ `group-chat`（MVP 只做单聊）/ `no-handle`（系统事件）/
+  （带 `[dsh]` 前缀的消息，防御深度；M8 起自发消息不带前缀）/
+  `group-chat`（MVP 只做单聊）/ `no-handle`（系统事件）/
   `invalid-handle`（手机号归一化失败，默认拒绝）/ `empty`（无文本也无
   BLOB，tapback 等）。
 - 双源文本合并：`text` 列优先，空则 typedstream 解码 attributedBody

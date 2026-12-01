@@ -308,7 +308,7 @@ describe('normalizeRows · skip branches', () => {
     expect(skipped(b).reason).toBe('invalid-handle');
   });
 
-  it('skips our own system replies by [dsh] prefix', () => {
+  it('skips [dsh]-prefixed bot messages (defense in depth)', () => {
     const [r] = normalizeRows([makeRow({ text: '[dsh] 会话已归档' })]);
     expect(skipped(r).reason).toBe('bot-prefix');
   });

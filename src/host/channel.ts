@@ -13,7 +13,7 @@ import { execFile } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
 import { readFile, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
-import type { Locale } from '@/core/i18n';
+import type { Locale, TFunction } from '@/core/i18n';
 import { makeT } from '@/core/i18n';
 import type { ReplyStyle } from '@/core/imessage/humanize';
 import { DEFAULT_CONFIG, DEFAULT_PRESET_ID } from '@/core/types/config';
@@ -114,6 +114,20 @@ export function nodeMediaDeps(): MediaDeps {
   };
 }
 
+/** /status 的模型展示：`provider/model`（agentDefaultModel.currentSelection() 字段）。 */
+const formatModel = (selection: { readonly provider: string; readonly model: string }): string =>
+  `${selection.provider}/${selection.model}`;
+
+/** 人设显示名：预设表 resolve 的 name（P4：可选字段）；服务缺席 / 预设不存在 /
+ *  解析抛错都回退 id（/status 是只读回执，不许因它炸通道）。 */
+async function presetDisplayName(services: DshPortServices, presetId: string): Promise<string> {
+  const name = await services.agentPresets?.resolve(presetId).then(
+    (resolved) => resolved.name,
+    () => undefined,
+  );
+  return name ?? presetId;
+}
+
 /** 外发暂存/清扫真 fs 绑定（M6.2；同 nodeMediaDeps 纪律）。 */
 export function nodeOutboundDeps(): OutboundDeps {
   return {
@@ -198,6 +212,8 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
           policy: { allowlist: readonly string[] };
           sessionSwitchedText: string;
           replyUnavailableText: string;
+          /** M8 命令回执的翻译函数（locale 热更时整体替换）。 */
+          t: TFunction;
           replyStyle: () => ReplyStyle;
         }
       | undefined;
@@ -288,6 +304,7 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
         mutableDeps.current.policy = { allowlist: patch.allowlist };
       mutableDeps.current.sessionSwitchedText = t('session.switched');
       mutableDeps.current.replyUnavailableText = t('reply.unavailable');
+      mutableDeps.current.t = t;
     }
     log.info('channel.config-updated', {
       locale: live.locale,
@@ -389,6 +406,14 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
     sessionSwitchedText: t('session.switched'),
     replyUnavailableText: t('reply.unavailable'),
     fileFailedNotice: (fileName: string) => t('file.sendFailed', { name: fileName }),
+    t,
+    // /status 的模型与人设（M8）：默认模型服务是必选面（同步调用，探针实测）；
+    // 人设 = 预设表 resolve 的显示名（P4：AgentPreset.name 可选），拿不到回退
+    // 生效预设 id；无预设服务的宿主同样回退 id。抛错由 pipeline 降级为 '-'
+    commandStatus: async () => ({
+      model: formatModel(env.services.agentDefaultModel.currentSelection()),
+      preset: await presetDisplayName(env.services, live.agentPreset || DEFAULT_PRESET_ID),
+    }),
     replyStyle: () => live.style,
     media,
     collector,

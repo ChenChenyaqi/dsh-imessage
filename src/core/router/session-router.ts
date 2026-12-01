@@ -28,7 +28,7 @@ export interface RouteResult {
   readonly sessionId: SessionId;
   /** 本次路由是否新建了会话。 */
   readonly created: boolean;
-  readonly reason: 'fresh' | 'rebind-archived' | 'rebind-missing' | 'reused';
+  readonly reason: 'fresh' | 'rebind-archived' | 'rebind-missing' | 'rebind-command' | 'reused';
 }
 
 export interface RouterDeps {
@@ -48,6 +48,9 @@ export interface RouterDeps {
 
 export interface SessionRouter {
   route(conversationKey: string): Promise<RouteResult>;
+  /** 主动换绑（/new，M8）：归档当前会话 → 新建 → 落盘。归档失败上抛、绑定
+   *  不动；新建失败时旧会话已归档而绑定未动——下一条消息走懒验证自动换绑。 */
+  rebind(conversationKey: string): Promise<RouteResult>;
   /** 反查：DSH 会话 id → 绑定的 iMessage 会话 key（未绑定 = undefined）。
    * 交付工具执行时的路由校验用（M6.2）。 */
   conversationKeyOf(sessionId: string): string | undefined;
@@ -121,6 +124,20 @@ export function makeSessionRouter(deps: RouterDeps): SessionRouter {
           conversationKey,
           status === 'archived' ? 'rebind-archived' : 'rebind-missing',
         );
+      }),
+    rebind: (conversationKey) =>
+      withLock(conversationKey, async (): Promise<RouteResult> => {
+        const binding = loadState().sessions[conversationKey];
+        if (binding) {
+          // 停工后归档（port 容忍已归档/已删除）；其余失败在此上抛，
+          // 不走到新建——绑定保持可用
+          await port.archiveSession(binding.sessionId);
+          log?.info('router.session-archived', {
+            conversationKey,
+            sessionId: binding.sessionId,
+          });
+        }
+        return createAndBind(conversationKey, 'rebind-command');
       }),
     conversationKeyOf(sessionId) {
       // 纯反查（无锁）：bindings 是追加式落盘事实，不加锁最多读到旧一瞬

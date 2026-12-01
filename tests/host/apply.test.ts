@@ -7,7 +7,14 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+
+// 包一层真实现：捕获 apply 传给 startImessageChannel 的 env（可选服务接线
+// 断言用）；行为仍是真 channel，其余用例不受影响
+vi.mock('@/host/channel', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/host/channel')>();
+  return { ...actual, startImessageChannel: vi.fn(actual.startImessageChannel) };
+});
 
 // env 覆盖：让 resolvePaths 落到临时目录（apply 内部自解析路径）
 const tempRoot = mkdtempSync(join(tmpdir(), 'apply-test-'));
@@ -16,6 +23,7 @@ process.env['DSH_IMESSAGE_HOME'] = tempRoot;
 
 const { apply } = await import('@/host/index');
 const { makeFakeDshHost } = await import('../helpers/fake-dsh-api');
+const { startImessageChannel } = await import('@/host/channel');
 
 /** 探测失败（不碰真 macOS IO）。 */
 const failingProbe = {
@@ -39,6 +47,7 @@ function makeCtx(
     attachments?: unknown;
     tools?: unknown;
     systemPrompt?: unknown;
+    compaction?: unknown;
   } = {},
 ) {
   const listeners = new Map<string, Array<(payload?: unknown) => void>>();
@@ -75,6 +84,7 @@ function makeCtx(
       if (name === 'attachments' && 'attachments' in options) return options.attachments;
       if (name === 'tools' && 'tools' in options) return options.tools;
       if (name === 'systemPrompt' && 'systemPrompt' in options) return options.systemPrompt;
+      if (name === 'compaction' && 'compaction' in options) return options.compaction;
       return undefined;
     },
     effect(fn: () => () => unknown) {
@@ -183,6 +193,27 @@ describe('apply · volatile config', () => {
     const result = await callStatus();
     expect(result.value).toMatchObject({ allowlistCount: 0 }); // 缺省 → []
     for (const dispose of disposers) void dispose();
+  });
+
+  it('wires the compaction service through when the host provides one (M8)', () => {
+    // 老宿主无该服务 → undefined（/compact 回「不支持」）；有则透传给 port；
+    // 非函数形状（脏服务）同样降级
+    const wired = (options: Parameters<typeof makeCtx>[0]): unknown => {
+      const made = makeCtx(options);
+      apply(made.ctx as never, { locale: 'zh', allowlist: [] }, { probe: failingProbe });
+      for (const dispose of made.disposers) void dispose();
+      const calls = vi.mocked(startImessageChannel).mock.calls;
+      const services = (calls.at(-1)?.[1] as unknown as { services: Record<string, unknown> })
+        .services;
+      // 接缝是取值函数：每次调用现取（服务可能晚于插件激活）
+      const accessor = services.compaction as () => unknown;
+      return typeof accessor === 'function' ? accessor() : accessor;
+    };
+    const good = { compactNow: async () => null };
+    expect(wired({ compaction: good })).toBe(good);
+    expect(wired({ compaction: { compactNow: 'not-a-function' } })).toBeUndefined();
+    expect(wired({ compaction: undefined })).toBeUndefined();
+    expect(wired({})).toBeUndefined();
   });
 
   it('wires the attachments service through when the host provides one (M6.1)', () => {

@@ -12,11 +12,11 @@
 // 可无差异复用）；mkdir 注入为记录型 no-op（host 层允许真 IO，但测试
 // 不落盘）。
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { asSessionId } from '@/core/types/dsh';
 import { asHostSessionId } from '@/host/dsh-api';
 import type { HostAgent } from '@/host/dsh-api';
-import { makeDshPort } from '@/host/dsh-port';
+import { makeDshPort, type HostCompactionService } from '@/host/dsh-port';
 import { makeFakeDshHost } from '../helpers/fake-dsh-api';
 
 // ---------------------------------------------------------------------------
@@ -652,5 +652,262 @@ describe('dsh-port · ask content blocks', () => {
     );
     // 空内容的用户消息会破坏宿主语义，兑底占位
     expect(followupsOf(h.host)).toEqual([[{ type: 'text', text: '[image]' }]]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M8 Step C · /new（archiveSession）与 /compact（compactSession）
+// ---------------------------------------------------------------------------
+
+async function makeSession(h: ReturnType<typeof makePort>): Promise<string> {
+  return h.port.createSession({ workspaceDir: 'ws/a', name: 'imessage a' });
+}
+
+describe('dsh-port · durable preset selection', () => {
+  const selectionOf = (h: ReturnType<typeof makePortWithPresets>) =>
+    h.host.log.filter((e) => e.kind === 'session.append' && e.type === 'agent-preset/selected');
+
+  it('records agent-preset/selected in the session log so the UI reads the preset we mounted', async () => {
+    // 真机事实（2026-12-01）：UI 的 presetForSession 读会话日志的
+    // agent-preset/selected（官方 session controller 在 setup 里补这条），不是头部
+    // meta；缺它的空白会话会在桌面端被默认预设覆盖（/new 建的会话被切成 standard）
+    const h = makePortWithPresets();
+
+    await h.port.createSession({ workspaceDir: 'ws/a', name: 'imessage a', preset: 'dafeiyu' });
+
+    expect(selectionOf(h)).toEqual([expect.objectContaining({ data: { agentPreset: 'dafeiyu' } })]);
+    expect(h.calls.mounted).toEqual({ id: 'dafeiyu' }); // 记账在 mount 之后
+    const kinds = h.host.log.map((e) => e.kind);
+    expect(kinds.indexOf('session.append')).toBeGreaterThan(kinds.indexOf('agents.create'));
+  });
+
+  it('records nothing without a preset (host default stays the session default)', async () => {
+    const h = makePortWithPresets();
+
+    await h.port.createSession({ workspaceDir: 'ws/a', name: 'imessage a' });
+
+    expect(selectionOf(h)).toEqual([]);
+  });
+
+  it('records nothing when the preset cannot be resolved (degrades to no preset)', async () => {
+    const h = makePortWithPresets({ resolveThrows: new Error('unknown preset') });
+
+    await h.port.createSession({ workspaceDir: 'ws/a', name: 'imessage a', preset: 'ghost' });
+
+    expect(selectionOf(h)).toEqual([]);
+  });
+});
+
+describe('dsh-port · archiveSession (/new)', () => {
+  it('archives with stopActivity so running work is stopped first', async () => {
+    const h = makePort();
+    const id = await makeSession(h);
+
+    await h.port.archiveSession(asSessionId(id));
+
+    expect(h.host.archiveCalls).toEqual([{ sessionId: id, stopActivity: true }]);
+    expect(h.host.archivedSessionIds).toEqual([id]);
+  });
+
+  it('tolerates an unknown session (already deleted on the host side)', async () => {
+    const h = makePort();
+
+    await expect(h.port.archiveSession(asSessionId('imessage-gone'))).resolves.toBeUndefined();
+    expect(h.host.archiveCalls).toHaveLength(1);
+  });
+
+  it('tolerates an already archived session', async () => {
+    const h = makePort();
+    const id = asSessionId(await makeSession(h));
+    await h.port.archiveSession(id);
+
+    await expect(h.port.archiveSession(id)).resolves.toBeUndefined();
+    expect(h.host.archivedSessionIds).toEqual([id]);
+  });
+
+  it('rethrows other failures (storage IO)', async () => {
+    const h = makePort();
+    const id = asSessionId(await makeSession(h));
+    h.host.failNextArchive(new Error('disk full'));
+
+    await expect(h.port.archiveSession(id)).rejects.toThrow('disk full');
+  });
+});
+
+describe('dsh-port · compactSession (/compact)', () => {
+  it('answers unsupported when the host has no compaction service', async () => {
+    const h = makePort();
+    const id = asSessionId(await makeSession(h));
+    h.host.compactionFake.dropService();
+
+    expect(await h.port.compactSession(id)).toEqual({ kind: 'unsupported' });
+    expect(h.host.compactionFake.calls).toEqual([]);
+  });
+
+  it('maps a null result to nothing', async () => {
+    const h = makePort();
+    const id = asSessionId(await makeSession(h));
+
+    expect(await h.port.compactSession(id)).toEqual({ kind: 'nothing' });
+    expect(h.host.compactionFake.calls).toEqual([{ sessionId: id }]);
+  });
+
+  it('maps a result to done with the shadowed count and token estimate', async () => {
+    const h = makePort();
+    const id = asSessionId(await makeSession(h));
+    h.host.scriptCompaction({ seqs: 3, tokens: 1234 });
+
+    expect(await h.port.compactSession(id)).toEqual({ kind: 'done', seqs: 3, tokens: 1234 });
+  });
+
+  it('maps ManualCompactionError busy to busy and other codes to failed', async () => {
+    const h = makePort();
+    const id = asSessionId(await makeSession(h));
+    h.host.scriptCompaction({ fail: 'busy' });
+    h.host.scriptCompaction({ fail: 'summary' });
+
+    expect(await h.port.compactSession(id)).toEqual({ kind: 'busy' });
+    expect(await h.port.compactSession(id)).toEqual({ kind: 'failed', code: 'summary' });
+  });
+
+  it('resumes a cold session before compacting', async () => {
+    const h = makePort();
+    const id = await makeSession(h);
+    await h.host.disposeAgent(id);
+
+    expect(await h.port.compactSession(asSessionId(id))).toEqual({ kind: 'nothing' });
+
+    const kinds = h.host.log.map((entry) => entry.kind);
+    const resumeAt = kinds.indexOf('agents.resume');
+    const compactAt = kinds.indexOf('compaction.compactNow');
+    expect(resumeAt).toBeGreaterThanOrEqual(0);
+    expect(compactAt).toBeGreaterThan(resumeAt);
+    expect(h.host.compactionFake.calls).toEqual([{ sessionId: id }]);
+  });
+
+  it('rethrows the abort reason when the signal aborts while compaction is pending', async () => {
+    const h = makePort();
+    const id = asSessionId(await makeSession(h));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.host.compactionFake.holdNext(gate);
+    const controller = new AbortController();
+    const pending = h.port.compactSession(id, controller.signal);
+    await vi.waitFor(() => expect(h.host.compactionFake.calls).toHaveLength(1));
+
+    controller.abort(new Error('stop'));
+    await expect(pending).rejects.toThrow('stop');
+    release(); // 让底层压缩观察到 signal 后收场（结果已被竞速丢弃）
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
+  it('looks the compaction service up per call, so one that activates after start is found', async () => {
+    // 真机事实（2026-12-01）：compaction-basic 依赖 llm/tokenMeter/sessions，
+    // 激活晚于本插件；ctx.get 只回 ACTIVE 实现——apply 期一次性捕获会永远是
+    // undefined。接缝必须是取值函数，每次 /compact 现取
+    const h = makePort();
+    const active: { service: HostCompactionService | undefined } = { service: undefined };
+    const late = makeDshPort({
+      services: { ...h.host.services, compaction: () => active.service },
+      events: h.host,
+      dataRoot: '/data/root',
+      mkdir: async () => undefined,
+    });
+    const id = asSessionId(await late.createSession({ workspaceDir: 'ws/a', name: 'imessage a' }));
+
+    expect(await late.compactSession(id)).toEqual({ kind: 'unsupported' });
+    active.service = h.host.services.compaction();
+    expect(await late.compactSession(id)).toEqual({ kind: 'nothing' });
+  });
+
+  it("reads compaction from the agent's preset group when the host plane has none", async () => {
+    // 真机事实（2026-12-01）：web-app 组合把 compaction-basic 在宿主平面 disabled，
+    // 预设用 cordis:group + isolate 自己挂——根 ctx 上 ctx.get('compaction') 永远空。
+    // 官方口子：agentPresets.serviceFor(agent, 'compaction') 读 Agent 隔离预设组内的服务
+    const h = makePort();
+    const asked: Array<{ hasCtx: boolean; name: string }> = [];
+    const scoped = makeDshPort({
+      services: {
+        ...h.host.services,
+        compaction: () => undefined,
+        agentPresets: {
+          resolve: async (id?: string) => ({ id: id ?? 'host-default' }),
+          mount: async () => undefined,
+          serviceFor: (agent: { ctx?: unknown }, name: string) => {
+            asked.push({ hasCtx: agent.ctx !== undefined, name });
+            return name === 'compaction' ? h.host.services.compaction() : undefined;
+          },
+        },
+      },
+      events: h.host,
+      dataRoot: '/data/root',
+      mkdir: async () => undefined,
+    });
+    const id = asSessionId(
+      await scoped.createSession({ workspaceDir: 'ws/a', name: 'imessage a' }),
+    );
+
+    expect(await scoped.compactSession(id)).toEqual({ kind: 'nothing' });
+
+    expect(asked).toEqual([{ hasCtx: true, name: 'compaction' }]);
+    expect(h.host.compactionFake.calls).toEqual([{ sessionId: id }]);
+  });
+
+  it('answers unsupported when neither the host plane nor the preset group provides compaction', async () => {
+    const h = makePort();
+    const scoped = makeDshPort({
+      services: {
+        ...h.host.services,
+        compaction: () => undefined,
+        agentPresets: {
+          resolve: async (id?: string) => ({ id: id ?? 'host-default' }),
+          mount: async () => undefined,
+          serviceFor: () => undefined,
+        },
+      },
+      events: h.host,
+      dataRoot: '/data/root',
+      mkdir: async () => undefined,
+    });
+    const id = asSessionId(
+      await scoped.createSession({ workspaceDir: 'ws/a', name: 'imessage a' }),
+    );
+
+    expect(await scoped.compactSession(id)).toEqual({ kind: 'unsupported' });
+    expect(h.host.compactionFake.calls).toEqual([]);
+  });
+
+  it('ignores a preset-group service without compactNow (shape check, same as the host plane)', async () => {
+    const h = makePort();
+    const scoped = makeDshPort({
+      services: {
+        ...h.host.services,
+        compaction: () => undefined,
+        agentPresets: {
+          resolve: async (id?: string) => ({ id: id ?? 'host-default' }),
+          mount: async () => undefined,
+          serviceFor: () => ({}),
+        },
+      },
+      events: h.host,
+      dataRoot: '/data/root',
+      mkdir: async () => undefined,
+    });
+    const id = asSessionId(
+      await scoped.createSession({ workspaceDir: 'ws/a', name: 'imessage a' }),
+    );
+
+    expect(await scoped.compactSession(id)).toEqual({ kind: 'unsupported' });
+  });
+
+  it('rethrows unexpected errors', async () => {
+    const h = makePort();
+    const id = await makeSession(h);
+    await h.host.disposeAgent(id);
+    h.host.failNextResume(new Error('boom'));
+
+    await expect(h.port.compactSession(asSessionId(id))).rejects.toThrow('boom');
   });
 });

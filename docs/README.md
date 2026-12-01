@@ -22,4 +22,4 @@
 
 ## 进行中
 
-（无）
+- [commands/](./commands/plan.md) — M8 命令：`/new` `/stop` `/help` `/compact` `/status`（不进 AI、回执不延时不分段）；实施中——Step A（命令契约层 + 去 `[dsh]` 前缀，[step-a.md](./commands/step-a.md)）Step B（管线并发化 + `/stop` `/help` `/status`，[step-b.md](./commands/step-b.md)）Step C（`/new` `/compact` 真实执行，[step-c.md](./commands/step-c.md)）与 Step D（文档 + 真机验收 8 条）已完成，真机验收通过
