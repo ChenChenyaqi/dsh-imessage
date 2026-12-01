@@ -837,3 +837,82 @@ describe('channel · M7 peer context', () => {
     expect(env.host.systemPromptFake.disposed).toContain('dsh-imessage:peer');
   }, 15_000);
 });
+
+// ---------------------------------------------------------------------------
+// M8 Step C · /new /compact 经装配层全链路 + /status 人设显示名
+// ---------------------------------------------------------------------------
+
+describe('channel · /new /compact through the assembled channel (M8 step C)', () => {
+  it('archives the bound session, binds a new one and publishes the peer context to it', async () => {
+    const env = makeEnv();
+    env.setContacts({ '+8613800000000': '小陈' });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'channel.started'), 1000);
+    env.insertAfterStart('你好', 'CMD-HELLO');
+    env.host.scriptReply({ text: '嗨' });
+    await waitFor(() => env.sender.sent.length > 0, 5000);
+    env.insertAfterStart('/new', 'CMD-NEW');
+    await waitFor(() => env.sender.sent.length > 1, 5000);
+    await channel.stop();
+
+    expect(env.sender.sent[1]).toEqual({
+      kind: 'system',
+      address: '+8613800000000',
+      text: '已开启新会话（旧会话已归档）',
+    });
+    expect(env.host.archiveCalls).toHaveLength(1);
+    expect(env.host.log.filter((e) => e.kind === 'agents.create')).toHaveLength(2);
+    const created = env.logLines.filter((l) => l.event === 'router.session-created');
+    expect(created.map((l) => l.reason)).toEqual(['fresh', 'rebind-command']);
+    // 新会话首绑 → M7 称呼段随之发布到新会话（空 state 启动无全量发布；
+    // 两次首绑各一条，第二条的 sessionId = rebind-command 建的那个）
+    const published = env.logLines.filter((l) => l.event === 'peer.published');
+    expect(published.map((l) => l.named)).toEqual([true, true]);
+    expect(published[1]?.sessionId).toBe(created[1]?.sessionId);
+  }, 10000);
+
+  it('compacts the bound session and acknowledges with the host result', async () => {
+    const env = makeEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'pipeline.cursor-initialized'), 1000);
+    env.insertAfterStart('/compact', 'CMD-COMPACT');
+    env.host.scriptCompaction({ seqs: 2, tokens: 50 });
+    await waitFor(() => env.sender.sent.length > 0, 5000);
+    await channel.stop();
+
+    expect(env.sender.sent[0]?.text).toBe('已压缩 2 条较早消息（约 50 tokens）');
+    expect(env.host.compactionFake.calls).toHaveLength(1);
+  }, 8000);
+
+  it('answers unsupported when the host has no compaction service', async () => {
+    const env = makeEnv();
+    env.host.compactionFake.dropService();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'pipeline.cursor-initialized'), 1000);
+    env.insertAfterStart('/compact', 'CMD-COMPACT');
+    await waitFor(() => env.sender.sent.length > 0, 5000);
+    await channel.stop();
+
+    expect(env.sender.sent[0]?.text).toBe('当前宿主不支持压缩');
+    expect(env.host.compactionFake.calls).toHaveLength(0);
+  }, 8000);
+
+  it('shows the preset display name in /status when the preset table has one', async () => {
+    const env = makeEnv({
+      config: {
+        allowlist: ['+8613800000000'],
+        locale: 'zh',
+        intervalMs: 1,
+        agentPreset: 'dafeiyu',
+      },
+    });
+    env.host.setPresetName('dafeiyu', '达菲鱼');
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'pipeline.cursor-initialized'), 1000);
+    env.insertAfterStart('/status', 'CMD-STATUS');
+    await waitFor(() => env.sender.sent.length > 0, 5000);
+    await channel.stop();
+
+    expect(env.sender.sent[0]?.text.split('\n')[2]).toBe('人设：达菲鱼');
+  }, 8000);
+});

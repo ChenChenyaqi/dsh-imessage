@@ -1,6 +1,6 @@
 # M8 · 命令（commands）
 
-> 状态：**Step A / B 已实施**（2026-11-28），Step C / D 待做。命令集、回执纪律、
+> 状态：**Step A / B / C 已实施**（2026-11-28），Step D 待做。命令集、回执纪律、
 > 分叉①α（管线并发化）、分叉③ε（去 `[dsh]` 前缀）均已由维护者定案。
 > 目标：让手机上的人不碰桌面也能「重开、叫停、看状态」。
 
@@ -207,10 +207,11 @@ src/host/channel.ts               装配：/status 快照（运行时长 / 处�
   `command.status-unavailable {error}`（模型/人设快照抛错，降级 `'-'`）
 - `pipeline.message-cancelled {guid, key, phase:'ask'}`；`pipeline.ask-start` 与
   `pipeline.message-failed` 增 `attempt`（1 起）
-- `router.session-archived {sessionId}`；既有 `router.session-created` 增
-  `reason: 'rebind-command'`
-- `command.compact-done {shadowedSeqs, shadowedTokens}` /
-  `command.compact-failed {code}`
+- `router.session-archived {conversationKey, sessionId}`；既有
+  `router.session-created` 增 `reason: 'rebind-command'`
+- `command.compact-done {key, seqs, tokens}` / `command.compact-failed {key, code}`
+  （`busy` 也记，排查「为什么没压」）；两条 locked 命令的非预期失败
+  `command.failed {name, key, error}`
 
 ## 分步交付
 
@@ -220,8 +221,9 @@ src/host/channel.ts               装配：/status 快照（运行时长 / 处�
 - **Step B 管线并发化**（已实施 2026-11-28）：按 α 终态状态机重构 + at-most-once
   不变量测试迁移 + `/stop` `/help` `/status` 内联 + channel 装配。实施清单与
   实施记录见 [step-b.md](./step-b.md)。
-- **Step C `/new` `/compact`**：`router.rebind` + `port.archiveSession` /
-  `port.compact` + 宿主探针（见下）+ 回执。
+- **Step C `/new` `/compact`**（已实施 2026-11-28）：`router.rebind` +
+  `port.archiveSession` / `port.compactSession` + 宿主源码事实（P1–P4）+ 回执。
+  实施记录见 [step-c.md](./step-c.md)。
 - **Step D 文档**：README 命令段（用户可见）、AGENTS 事件表与排查表、
   PLAN / README 索引；真机验收。
 
@@ -229,9 +231,17 @@ src/host/channel.ts               装配：/status 快照（运行时长 / 处�
 
 - P1 `ctx.compaction` 在用户实际 DSH 构建中可达；冷会话上 `compactNow` 是否
   必须先 `acquireAgent`；`ManualCompactAgentContext` 的 options 形状。
+  ——**源码事实已答**（Step C）：`compactNow` 第一步即
+  `agent.runMaintenance(...)`，必须是活上下文 → 先 `acquireAgent`；服务经
+  `ctx.get('compaction')` 动态取（`CompactionEngine` 注册名）；「用户构建中
+  可达」留真机验收（Step D，`/compact` 回执不是「不支持」即证）。
 - P2 `archiveSession(id, {stopActivity:true})` 对刚 ask 完的会话是否即成功。
+  ——**源码事实已答**：`stopActivity` 先写归档、再请求停工、resolve 在两者
+  之后；`/new` 走 per-key 锁，ask 已结束，不会撞 `WorkspaceActiveSessionError`。
 - P3 `currentSelection()` 字段名（provider / model / reasoning）用于 `/status`。
+  ——**已答**（Step B）：`provider` / `model`，回执 `provider/model`。
 - P4 preset 显示名：`agentPresets.resolve(id)` 是否带 label。
+  ——**源码事实已答**：`AgentPreset.name?`（可选），回执 `name ?? id`。
 - P5 `/stop` 后 DSH 侧 turn 确实中止、不再烧 token（超时路径已证 cancel 生效，
   复用验证即可）。
 

@@ -19,6 +19,7 @@ import type {
   AskInput,
   AskPart,
   AskStream,
+  CompactOutcome,
   DshPort,
   SessionId,
   SessionStatus,
@@ -66,10 +67,27 @@ export class DshAskError extends Error {
 /** 适配层需要的宿主服务子集（inject 声明与之一致）。 */
 /** agentPresets 服务最小面（无该服务的宿主上 undefined = 用宿主默认预设）。 */
 export interface HostAgentPresetsService {
-  /** 解析预设 id（undefined = 默认）；不存在时抛错。 */
-  resolve(id?: string): Promise<{ readonly id: string }>;
+  /** 解析预设 id（undefined = 默认）；不存在时抛错。name 为显示名（可选，P4）。 */
+  resolve(id?: string): Promise<{ readonly id: string; readonly name?: string }>;
   /** 把预设组合挂到 agent 上下文（人设生效的唯一路径）。 */
   mount(agentContext: unknown, id: string): Promise<unknown>;
+}
+
+/** compaction 服务最小面（M8 /compact；无该服务的宿主上 undefined =
+ *  回「不支持」，聊天不受影响）。 */
+export interface HostCompactionService {
+  /** 显式压缩一个空闲会话；agent 须是活上下文（带 runMaintenance）。
+null = 无可压缩内容；预期失败抛 name === 'ManualCompactionError' 且带 code。 */
+  compactNow(
+    agent: unknown,
+    signal: AbortSignal,
+    sourceCommandId?: string,
+  ): Promise<HostCompactionResult | null>;
+}
+
+export interface HostCompactionResult {
+  readonly shadowedSeqs: readonly unknown[];
+  readonly shadowedTokenCount: number;
 }
 
 export interface DshPortServices {
@@ -85,6 +103,8 @@ export interface DshPortServices {
   readonly tools?: HostToolsService;
   /** 可选：prompt 组装服务（老宿主无 = 不注入身份段，M7）。 */
   readonly systemPrompt?: HostSystemPromptService;
+  /** 可选：压缩服务（老宿主无 = /compact 回「不支持」，M8）。 */
+  readonly compaction?: HostCompactionService;
 }
 
 /** 单次 ask 的收口上限：宿主走失 turn/end 时兜底，防单条消息永久堵死通道。 */
@@ -259,6 +279,71 @@ export function makeDshPort(deps: DshPortDeps): DshPort {
     return content as HostUserMessage['content'];
   }
 
+  /** /new：归档（源码事实：stopActivity 先写归档再请求停工，resolve 即
+   *  停工已请求；已归档幂等）。会话确定不存在（宿主侧已删）容忍——
+   *  归档的目的已达成；其余失败（存储 IO）原样上抛，调用方保持绑定不动。 */
+  async function archiveSession(sessionId: SessionId): Promise<void> {
+    const id: string = sessionId;
+    try {
+      await services.workspaceRegistry.archiveSession(id as HostSessionId, {
+        stopActivity: true,
+      });
+    } catch (error) {
+      if ((error as { name?: string }).name === 'WorkspaceUnknownSessionError') return;
+      throw error;
+    }
+  }
+
+  /** 操作与 abort 竞速：signal 中止立即抛 reason；底层操作（已拿到同一
+   *  signal）自行收场。两个分支都接住底层结果，不会留下 unhandled rejection。 */
+  function raceAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = (): void => {
+        reject(signal.reason ?? new Error('aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      const settle = (outcome: () => void): void => {
+        signal.removeEventListener('abort', onAbort);
+        outcome();
+      };
+      operation.then(
+        (value) => settle(() => resolve(value)),
+        (err: unknown) => settle(() => reject(err)),
+      );
+    });
+  }
+
+  /** /compact：活上下文（带 runMaintenance）→ compactNow；结果与预期失败
+   *  （name === 'ManualCompactionError'）映射为 CompactOutcome，调用方只做
+   *  文案映射。无 compaction 服务 = unsupported（老宿主降级纪律）。 */
+  async function compactSession(
+    sessionId: SessionId,
+    signal?: AbortSignal,
+  ): Promise<CompactOutcome> {
+    const compaction = services.compaction;
+    if (compaction === undefined) return { kind: 'unsupported' };
+    const agent = await acquireAgent(sessionId);
+    const operationSignal = signal ?? new AbortController().signal;
+    try {
+      const result = await raceAbort(
+        compaction.compactNow(agent, operationSignal),
+        operationSignal,
+      );
+      if (result === null) return { kind: 'nothing' };
+      return {
+        kind: 'done',
+        seqs: result.shadowedSeqs.length,
+        tokens: result.shadowedTokenCount,
+      };
+    } catch (error) {
+      const { name, code } = error as { name?: string; code?: string };
+      if (name === 'ManualCompactionError' && typeof code === 'string') {
+        return code === 'busy' ? { kind: 'busy' } : { kind: 'failed', code };
+      }
+      throw error;
+    }
+  }
+
   /**
    * 事件队列：把宿主的推送式事件转成拉取式迭代。turn/end 是收口信号。
    * 消费方提前退出（break/throw）时经 generator 的 return 钩子卸载监听。
@@ -375,5 +460,5 @@ export function makeDshPort(deps: DshPortDeps): DshPort {
     })();
   }
 
-  return { createSession, getSessionStatus, ask };
+  return { createSession, getSessionStatus, ask, archiveSession, compactSession };
 }

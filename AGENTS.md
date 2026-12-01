@@ -130,10 +130,15 @@
   通知自身失败见 `pipeline.notify-failed`；均 at-most-once 不重试）。
   工具被拒不入队：`artifact.tool-rejected`（`reason`——无 agent 语境 /
   非 iMessage 会话 / 参数与限额拒绝，AI 会收到同文案的报错）
-- 会话：`router.session-created`、`router.orphan-session`
+- 会话：`router.session-created`（`reason`：fresh / rebind-archived /
+  rebind-missing / reused / rebind-command）、`router.orphan-session`、
+  `router.session-archived {conversationKey, sessionId}`（`/new` 归档旧会话）
 - 命令（M8）：`command.received {name, key}`（未知名记 `name:'unknown'`——
-  未知名是用户正文）→ `command.done {name, ms}`；旁支
-  `command.receipt-failed`（非权限的回执失败）、`command.status-unavailable`
+  未知名是用户正文）→ `command.done {name, ms}`；`/compact` 成功
+  `command.compact-done {key, seqs, tokens}`；旁支 `command.receipt-failed`
+  （非权限的回执失败）、`command.status-unavailable`、`command.failed
+  {name, key, error}`（`/new` `/compact` 非预期失败）、`command.compact-failed
+  {key, code}`（`busy` 也记）
 - 身份上下文（M7）：`peer.published`（启动全量 / 配置热更（contacts 变化）/
   新会话首绑时，每绑定一条；字段 conversationKey/sessionId/named，
   称呼文本永不入日志；称呼存 profile config 的 contacts 字段，

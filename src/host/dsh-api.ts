@@ -320,6 +320,12 @@ export interface HostWorkspaceRegistry {
   create(absolutePath: string): Promise<HostWorkspace>;
   /** 探针：可直读的持久归档集；includes 判归档（getSessionStatus 数据源）。 */
   readonly archivedSessionIds: ReadonlyArray<HostSessionId>;
+  /** 源码事实：stopActivity:true 先写归档再请求停工，resolve 即两者都已发生；
+   *  已归档幂等；会话不存在抛 WorkspaceUnknownSessionError。 */
+  archiveSession(
+    sessionId: HostSessionId,
+    options?: { readonly stopActivity?: boolean },
+  ): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------

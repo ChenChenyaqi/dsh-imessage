@@ -14,7 +14,7 @@
 | `src/core/types/messages.ts` | `NormalizedMessage` 内核标准消息形态 + 形状守卫 `isNormalizedMessage` + fail-loudly 工厂 `makeNormalizedMessage` |
 | `src/core/types/state.ts` | `ChannelState` 契约（version / cursor / seenIds / sessions）+ 纯函数更新（`recordBinding` / `deriveWorkspaceDir`）与形状守卫 |
 | `src/core/types/config.ts` | `PluginConfig` 纯类型与 `DEFAULT_CONFIG`；校验走 host 层 Schemastery schema（D9），本文件不重复校验 |
-| `src/core/types/dsh.ts` | `DshPort` 接口契约：`SessionId`（branded 不透明令牌）、createSession / getSessionStatus / ask 流式——接口在底座定义，真实现 M4 在 host 层 |
+| `src/core/types/dsh.ts` | `DshPort` 接口契约：`SessionId`（branded 不透明令牌）、createSession / getSessionStatus / ask 流式（M8 增 archiveSession / compactSession）——接口在底座定义，真实现 M4 在 host 层 |
 | `src/core/i18n/index.ts` | zh/en 词条表（扁平 key，D6）+ `makeT`：`{placeholder}` 插值、漏译回退另一语言、双缺返回 key 本身 |
 | `src/core/log/jsonl.ts` | `makeLogger`（sink 注入、minLevel、写入永不抛错）+ `makeFileSink`（按天滚动 + 惰性清理的文件 sink） |
 | `src/core/stores/atomic.ts` | JSON 原子读写机制：tmp + rename 落位；`readJson`（ENOENT → undefined，解析失败抛 `JsonCorruptError`） |

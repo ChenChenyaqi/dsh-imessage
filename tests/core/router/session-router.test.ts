@@ -16,6 +16,10 @@ interface Harness {
   readonly warnings: Array<{ event: string; fields?: Record<string, unknown> }>;
   /** 读当前内存 state（断言用）。 */
   snapshot(): ReturnType<typeof makeChannelState>;
+  /** onSessionCreated 回调记录（按序）。 */
+  readonly created: Array<{ key: string; sessionId: string }>;
+  /** info 日志记录（按序）。 */
+  readonly infos: Array<{ event: string; fields?: Record<string, unknown> }>;
   /** 一次性注入下一次落盘失败（抛出值可自定义，默认 Error("disk full")）。 */
   failNextSave(err?: unknown): void;
 }
@@ -24,6 +28,8 @@ function makeHarness(): Harness {
   let state = makeChannelState();
   const port = makeFakeDshPort();
   const warnings: Harness['warnings'] = [];
+  const infos: Harness['infos'] = [];
+  const created: Harness['created'] = [];
   let failSave: { err: unknown } | null = null;
   const router = makeSessionRouter({
     port,
@@ -39,13 +45,16 @@ function makeHarness(): Harness {
     },
     log: {
       warn: (event, fields) => warnings.push({ event, fields: { ...fields } }),
-      info: () => {},
+      info: (event, fields) => infos.push({ event, fields: { ...fields } }),
     },
+    onSessionCreated: (key, sessionId) => created.push({ key, sessionId }),
   });
   return {
     port,
     router,
     warnings,
+    created,
+    infos,
     snapshot: () => state,
     failNextSave: (err: unknown = new Error('disk full')) => {
       failSave = { err };
@@ -364,5 +373,70 @@ describe('session router · onSessionCreated (M7)', () => {
   it('is optional (absent callback never throws)', async () => {
     const h = makeHarness(); // 无 onSessionCreated
     await expect(h.router.route(KEY)).resolves.toMatchObject({ created: true });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M8 Step C · 主动换绑（/new）
+// ---------------------------------------------------------------------------
+
+describe('session router · rebind (/new)', () => {
+  it('archives the current session, creates a new one and re-points the binding', async () => {
+    const h = makeHarness();
+    const first = await h.router.route(KEY);
+
+    const result = await h.router.rebind(KEY);
+
+    expect(result.created).toBe(true);
+    expect(result.reason).toBe('rebind-command');
+    expect(result.sessionId).not.toBe(first.sessionId);
+    expect(h.port.archiveCalls).toEqual([first.sessionId]);
+    expect(h.snapshot().sessions[KEY]?.sessionId).toBe(result.sessionId);
+    expect(h.created).toEqual([
+      { key: KEY, sessionId: first.sessionId },
+      { key: KEY, sessionId: result.sessionId },
+    ]);
+    expect(h.infos).toContainEqual({
+      event: 'router.session-archived',
+      fields: { conversationKey: KEY, sessionId: first.sessionId },
+    });
+    expect(h.infos).toContainEqual({
+      event: 'router.session-created',
+      fields: { conversationKey: KEY, sessionId: result.sessionId, reason: 'rebind-command' },
+    });
+  });
+
+  it('keeps the binding and rethrows when archiving fails', async () => {
+    const h = makeHarness();
+    const first = await h.router.route(KEY);
+    h.port.failNextArchive(new Error('disk full'));
+
+    await expect(h.router.rebind(KEY)).rejects.toThrow('disk full');
+
+    expect(h.snapshot().sessions[KEY]?.sessionId).toBe(first.sessionId);
+    expect(h.port.createdCalls).toHaveLength(1);
+    expect(h.created).toHaveLength(1);
+  });
+
+  it('creates the first session when nothing is bound yet', async () => {
+    const h = makeHarness();
+
+    const result = await h.router.rebind(KEY);
+
+    expect(result).toMatchObject({ created: true, reason: 'rebind-command' });
+    expect(h.port.archiveCalls).toEqual([]);
+    expect(h.snapshot().sessions[KEY]?.sessionId).toBe(result.sessionId);
+  });
+
+  it('leaves the archived session bound when creating the new one fails (lazy validation rebinds later)', async () => {
+    const h = makeHarness();
+    const first = await h.router.route(KEY);
+    h.port.failNextCreate(new Error('host down'));
+
+    await expect(h.router.rebind(KEY)).rejects.toThrow('host down');
+
+    // 归档已生效、绑定未动：下一条消息走懒验证自动换绑（rebind-archived）
+    expect(h.snapshot().sessions[KEY]?.sessionId).toBe(first.sessionId);
+    expect(await h.router.route(KEY)).toMatchObject({ created: true, reason: 'rebind-archived' });
   });
 });

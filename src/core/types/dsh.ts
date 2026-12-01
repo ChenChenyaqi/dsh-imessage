@@ -1,7 +1,8 @@
 // DshPort：core 对 DeepSeek Harness 宿主的最小接口契约。
 //
 // M3 定义接口 + 用 fake 驱动内核；M4 在 host 层用 apiProxy 实现真货。
-// 接口面只放内核需要的三件事：开会话、查会话状态、流式提问。
+// 接口面只放内核需要的事：开会话、查会话状态、流式提问，M8 加归档与
+// 压缩（/new /compact）。
 //
 // 设计约定：
 // - SessionId 为不透明 branded string：DSH 允许调用方自带 id，本插件
@@ -75,4 +76,19 @@ export interface DshPort {
   getSessionStatus(sessionId: SessionId): Promise<SessionStatus>;
   /** 流式提问。signal 中止后停止产出。 */
   ask(input: AskInput): AskStream;
+  /** /new：归档会话（停工后归档；已归档幂等；会话确定不存在容忍）。
+   *  其余失败原样上抛——调用方保持绑定不动。 */
+  archiveSession(sessionId: SessionId): Promise<void>;
+  /** /compact：显式压缩。signal 中止 → 立即抛 reason（与 ask 同款 abort
+   *  语义；底层压缩收到同一 signal 后自行收场）。 */
+  compactSession(sessionId: SessionId, signal?: AbortSignal): Promise<CompactOutcome>;
 }
+
+/** /compact 的结果（M8）：失败都是「预期类别」而非异常——调用方只做
+ *  文案映射，不重试。unsupported = 宿主无 compaction 服务（老宿主）。 */
+export type CompactOutcome =
+  | { readonly kind: 'done'; readonly seqs: number; readonly tokens: number }
+  | { readonly kind: 'nothing' }
+  | { readonly kind: 'busy' }
+  | { readonly kind: 'failed'; readonly code: string }
+  | { readonly kind: 'unsupported' };

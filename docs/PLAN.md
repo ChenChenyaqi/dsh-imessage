@@ -57,16 +57,16 @@ tmpdir 暂存纪律 + imessage_send_file 交付工具）、引用回复携带媒
   自证 + 热更闭环；未填/非 iMessage/老宿主降级由单测覆盖——记录见
   `docs/identity-context/plan.md` 验收段
 
-### M8 · 命令 → **实施中：Step A / B 已完成**（2026-11-28）
+### M8 · 命令 → **实施中：Step A / B / C 已完成**（2026-11-28）
 - 手机上不碰桌面也能「重开、叫停、看状态」：命令集五条
   `/new` `/stop` `/help` `/compact` `/status`；不区分管理员、不放任何
   改全局配置的命令；命令消息不进 AI，回执不延时不分段
 - 已落地（`feat/commands`）：命令契约层 parse / catalog / dispatch + 16 条
   `command.*` 词条；管线并发化（claim 即推进 cursor、per-key 后台任务、
   停机排空）；`/stop`（三态，只中断 ask 阶段）`/help` `/status` 内联回执，
-  未知名回执；`/new` `/compact` 进任务暂回「未就绪」
-- 待做 Step C（`/new` `/compact` 真实执行 + 宿主探针 P1–P5）、Step D（README
-  命令段、AGENTS 事件表、真机验收）
+  未知名回执；`/new`（归档旧会话 + 换绑 + M7 称呼段发布到新会话）
+  `/compact`（活上下文 `compactNow`，五态回执，`/stop` 可取消）
+- 待做 Step D（README 命令段、AGENTS 排查表、真机验收 8 条、探针 P5）
 - 分叉①定案 α：管线并发化——claim 即推进 cursor，per-key 锁后台处理，
   `/stop` `/help` `/status` 循环内联（原串行管线下一律消息全程阻塞轮询，
   `/stop` 不可达）；状态机变简，顺带消除多号码 head-of-line blocking

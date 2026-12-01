@@ -79,8 +79,9 @@ export interface PipelineDeps {
   readonly fileFailedNotice: (fileName: string) => string;
   /** 翻译函数（M8 命令回执；host 在 locale 热更时整体替换）。 */
   readonly t: TFunction;
-  /** /status 的模型与人设（M8）；缺省或抛错 → '-'。 */
-  readonly commandStatus?: () => { readonly model: string; readonly preset: string };
+  /** /status 的模型与人设（M8）：异步——人设显示名要经预设表 resolve；
+   *  缺省或抛错 → '-'。 */
+  readonly commandStatus?: () => Promise<{ readonly model: string; readonly preset: string }>;
   /** 回复风格（分段开关/上限/延时系数）。用时读 → UI 热改立即生效。 */
   readonly replyStyle?: () => ReplyStyle;
   /** 媒体加载（M6.1 收图；已绑定 IO deps 的高阶面，host 组装层注入）。
@@ -279,9 +280,9 @@ export async function runPipeline(
   const since = formatClock(now());
   const STATUS_FALLBACK = { model: '-', preset: '-' } as const;
   /** 模型/人设快照：宿主服务缺失或抛错都降级为 '-'（/status 永不打断循环）。 */
-  const statusInfo = (): { readonly model: string; readonly preset: string } => {
+  const statusInfo = async (): Promise<{ readonly model: string; readonly preset: string }> => {
     try {
-      return deps.commandStatus?.() ?? STATUS_FALLBACK;
+      return (await deps.commandStatus?.()) ?? STATUS_FALLBACK;
     } catch (err) {
       log?.warn('command.status-unavailable', { error: errorText(err) });
       return STATUS_FALLBACK;
@@ -289,13 +290,13 @@ export async function runPipeline(
   };
 
   /** 内联命令的回执文案（有副作用的只有 /stop：先 abort 队首任务再回执）。 */
-  const inlineText = (def: InlineCommandDef, msg: NormalizedMessage): string => {
+  const inlineText = async (def: InlineCommandDef, msg: NormalizedMessage): Promise<string> => {
     const key = msg.conversationKey;
     switch (def.name) {
       case 'help':
         return renderHelp(deps.t);
       case 'status': {
-        const info = statusInfo();
+        const info = await statusInfo();
         return deps.t('command.status', {
           since,
           processed,
@@ -396,6 +397,51 @@ export async function runPipeline(
     }
   };
 
+  /** locked 命令的真实执行（M8 Step C；per-key 锁内，会话已空闲）：
+   *  /new → 归档 + 换绑；/compact → 压缩绑定会话。返回回执文案；非预期
+   *  失败上抛给调用方归类（取消/停机/权限/失败回执）。 */
+  const runLockedCommand = async (
+    def: LockedCommandDef,
+    msg: NormalizedMessage,
+    entry: InflightEntry,
+    taskSignal: AbortSignal,
+  ): Promise<string> => {
+    const { conversationKey: key } = msg;
+    switch (def.name) {
+      case 'new':
+        await router.rebind(key);
+        return deps.t('command.new.done');
+      case 'compact': {
+        // /stop 可取消：runMaintenance 可中止（与 ask 同款 taskSignal）
+        entry.phase = 'ask';
+        const { sessionId } = await router.route(key);
+        const outcome = await port.compactSession(sessionId, taskSignal);
+        switch (outcome.kind) {
+          case 'done':
+            log?.info('command.compact-done', {
+              key,
+              seqs: outcome.seqs,
+              tokens: outcome.tokens,
+            });
+            return deps.t('command.compact.done', {
+              seqs: outcome.seqs,
+              tokens: outcome.tokens,
+            });
+          case 'nothing':
+            return deps.t('command.compact.nothing');
+          case 'busy':
+            log?.warn('command.compact-failed', { key, code: 'busy' });
+            return deps.t('command.compact.busy');
+          case 'failed':
+            log?.warn('command.compact-failed', { key, code: outcome.code });
+            return deps.t('command.compact.failed');
+          case 'unsupported':
+            return deps.t('command.compact.unsupported');
+        }
+      }
+    }
+  };
+
   /** 单条消息的后台任务（per-key 锁内）：ask（任务内重试）→ send → 交付。
    *  claim 已在入队前落盘；本函数不再碰状态文件。 */
   const runTask = async (
@@ -410,11 +456,25 @@ export async function runPipeline(
     const taskSignal = AbortSignal.any([channelSignal, entry.controller.signal]);
     try {
       if (locked !== undefined) {
-        // /new /compact：Step C 在此换成真实执行；过渡期告知未就绪（不进 AI）
         const { name } = locked;
         log?.info('command.received', { name, key });
+        let text: string;
         try {
-          await sender.sendSystem(key, deps.t('common.notReady'));
+          text = await runLockedCommand(locked, msg, entry, taskSignal);
+        } catch (err) {
+          // 取消/停机与普通消息同款收口（不计失败、不发回执）
+          if (entry.controller.signal.aborted) {
+            log?.info('pipeline.message-cancelled', { guid, key, phase: 'ask' });
+            return 'cancelled';
+          }
+          // 权限错只可能来自发送（回执在下面发），执行本身（归档/新建/压缩）
+          // 是宿主调用，不会抛 osascript 权限错——这里不设权限分支
+          if (channelSignal.aborted) return 'aborted';
+          log?.warn('command.failed', { name, key, error: errorText(err) });
+          text = deps.t(`command.${name}.failed`);
+        }
+        try {
+          await sender.sendSystem(key, text);
         } catch (err) {
           if (isPermissionError(err)) {
             log?.error('pipeline.permission-stopped', { guid });
@@ -666,20 +726,22 @@ export async function runPipeline(
           enqueue(msg, undefined, claimAt);
           continue;
         }
+        const receivedAt = now();
         let name: string;
         let receipt: string;
         if (plan.kind === 'unknown') {
           name = 'unknown'; // 未知名是用户正文，不入日志（回执照常回显）
+          log?.info('command.received', { name, key: msg.conversationKey });
           receipt = deps.t('common.unknownCommand', { command: `/${plan.name}` });
         } else if (plan.def.mode === 'locked') {
           enqueue(msg, plan.def, claimAt);
           continue;
         } else {
           name = plan.def.name;
-          receipt = inlineText(plan.def, msg);
+          // received 先于快照：/status 的模型/人设是异步取的，卡住也要留痕
+          log?.info('command.received', { name, key: msg.conversationKey });
+          receipt = await inlineText(plan.def, msg);
         }
-        const receivedAt = now();
-        log?.info('command.received', { name, key: msg.conversationKey });
         try {
           await sender.sendSystem(msg.conversationKey, receipt);
         } catch (err) {

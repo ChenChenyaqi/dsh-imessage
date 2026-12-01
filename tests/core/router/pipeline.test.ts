@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import { asSessionId } from '@/core/types/dsh';
+
 import type { ChatDbRow } from '@/core/imessage/chatdb';
 import { SendError } from '@/core/imessage/sender';
 import { runPipeline, type PipelineOptions } from '@/core/router/pipeline';
@@ -1684,7 +1686,7 @@ describe('pipeline · inline commands (M8 step B)', () => {
 
   it('answers /status inline with exactly three lines', async () => {
     const h = makeHarness(4, {
-      commandStatus: () => ({ model: 'deepseek-chat', preset: 'dafeiyu' }),
+      commandStatus: async () => ({ model: 'deepseek-chat', preset: 'dafeiyu' }),
     });
     h.swapReplyStyle({ chunked: false, maxChunks: 8, delayFactor: 1 });
     h.feed([cmd(5, '你好')]);
@@ -1715,7 +1717,7 @@ describe('pipeline · inline commands (M8 step B)', () => {
 
   it('survives a throwing status source and still answers /status', async () => {
     const h = makeHarness(4, {
-      commandStatus: () => {
+      commandStatus: async () => {
         throw new Error('host service gone');
       },
     });
@@ -1809,21 +1811,6 @@ describe('pipeline · inline commands (M8 step B)', () => {
       '> 引用了对方之前发的消息：被引用的原话\n/status',
     ]);
     expect(h.sender.sent.filter((s) => s.kind === 'system')).toHaveLength(0);
-  });
-
-  it('acknowledges locked commands (/new, /compact) as not-ready until Step C lands', async () => {
-    const h = makeHarness();
-    h.feed([cmd(5, '/new'), cmd(6, '/compact')]);
-
-    const result = await h.run();
-
-    expect(result).toEqual({ reason: 'aborted', processed: 2 });
-    expect(h.sender.sent).toEqual([
-      { kind: 'system', address: ME, text: '我还没准备好，请稍后再试' },
-      { kind: 'system', address: ME, text: '我还没准备好，请稍后再试' },
-    ]);
-    expect(h.port.askCalls).toHaveLength(0);
-    expect(fieldsOf(h, 'command.received')).toMatchObject({ name: 'new' });
   });
 
   it('swallows a failed inline receipt and keeps polling', async () => {
@@ -2040,5 +2027,171 @@ describe('pipeline · command receipts under failure and shutdown (M8 step B)', 
     // 回执放行后循环看到内部停机：以 permission-stopped 收尾，两条都算处理完
     expect(await run).toEqual({ reason: 'permission-stopped', processed: 2 });
     expect(h.sender.sent).toEqual([{ kind: 'system', address: ME, text: renderHelp(makeT('zh')) }]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M8 Step C · /new /compact 真实执行（locked：等在途回答发完再动手）
+// ---------------------------------------------------------------------------
+
+const NEW_DONE = '已开启新会话（旧会话已归档）';
+const NEW_FAILED = '开新会话失败，稍后再试';
+const systemTexts = (h: Harness) =>
+  h.sender.sent.flatMap((s) => (s.kind === 'system' ? [s.text] : []));
+
+describe('pipeline · /new (M8 step C)', () => {
+  it('archives the current session, binds a fresh one and acknowledges; later messages use it', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '你好'), cmd(6, '/new'), cmd(7, '再见')]);
+    h.port.queueAsk({ chunks: ['你也好'] });
+    h.port.queueAsk({ chunks: ['再见'] });
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 3 });
+    expect(h.port.archiveCalls).toEqual([asSessionId('dsh-1')]);
+    expect(h.port.askCalls.map((a) => a.sessionId)).toEqual(['dsh-1', 'dsh-2']);
+    expect(systemTexts(h)).toEqual([NEW_DONE]);
+    expect(fieldsOf(h, 'command.done')).toMatchObject({ name: 'new' });
+  });
+
+  it('reports failure and keeps the binding when archiving fails', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '你好'), cmd(6, '/new'), cmd(7, '还在吗')]);
+    h.port.queueAsk({ chunks: ['在'] });
+    h.port.queueAsk({ chunks: ['在的'] });
+    h.port.failNextArchive(new Error('disk full'));
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 3 });
+    expect(systemTexts(h)).toEqual([NEW_FAILED]);
+    expect(fieldsOf(h, 'command.failed')).toMatchObject({ name: 'new', error: 'disk full' });
+    // 归档没成功：绑定未动，后续消息仍进原会话
+    expect(h.port.askCalls.map((a) => a.sessionId)).toEqual(['dsh-1', 'dsh-1']);
+  });
+
+  it('reports failure when the new session cannot be created; the archived binding rebinds lazily', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '你好'), cmd(6, '/new'), cmd(7, '还在吗')]);
+    // 上膛时机 = 首条消息回答完（dsh-1 已建、/new 尚未开始；非空批后循环
+    // 立刻拉下一批，所以不能用 beforeFetch 钩子）
+    h.port.queueAsk({
+      chunks: ['在'],
+      onEnd: () => h.port.failNextCreate(new Error('host down')),
+    });
+    h.port.queueAsk({ chunks: ['在的'] });
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 3 });
+    expect(systemTexts(h)).toEqual([NEW_FAILED, SWITCHED_TEXT]);
+    expect(h.port.askCalls.map((a) => a.sessionId)).toEqual(['dsh-1', 'dsh-2']);
+  });
+});
+
+describe('pipeline · /compact (M8 step C)', () => {
+  it('compacts the bound session and acknowledges with the count and token estimate', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '你好'), cmd(6, '/compact')]);
+    h.port.queueAsk({ chunks: ['你好'] });
+    h.port.queueCompact({ outcome: { kind: 'done', seqs: 3, tokens: 1234 } });
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 2 });
+    expect(h.port.compactCalls).toEqual([asSessionId('dsh-1')]);
+    expect(systemTexts(h)).toEqual(['已压缩 3 条较早消息（约 1234 tokens）']);
+    expect(fieldsOf(h, 'command.compact-done')).toMatchObject({ seqs: 3, tokens: 1234 });
+  });
+
+  it('answers nothing to compact when the conversation has no history', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/compact')]);
+
+    await h.run();
+
+    expect(systemTexts(h)).toEqual(['没有可压缩的内容']);
+    expect(h.port.compactCalls).toEqual([asSessionId('dsh-1')]);
+  });
+
+  it('maps busy, failed and unsupported outcomes to their receipts', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/compact'), cmd(6, '/compact'), cmd(7, '/compact')]);
+    h.port.queueCompact({ outcome: { kind: 'busy' } });
+    h.port.queueCompact({ outcome: { kind: 'failed', code: 'summary' } });
+    h.port.queueCompact({ outcome: { kind: 'unsupported' } });
+
+    await h.run();
+
+    expect(systemTexts(h)).toEqual(['正忙，稍后再试', '压缩失败，稍后再试', '当前宿主不支持压缩']);
+    // busy 与失败 code 都留痕（busy 不算失败回执，但排查「为什么没压」要看它）
+    expect(h.logLines.filter((l) => l.event === 'command.compact-failed')).toEqual([
+      { level: 'warn', event: 'command.compact-failed', fields: { key: ME, code: 'busy' } },
+      { level: 'warn', event: 'command.compact-failed', fields: { key: ME, code: 'summary' } },
+    ]);
+  });
+
+  it('reports an unexpected failure and keeps polling', async () => {
+    const h = makeHarness();
+    h.feed([cmd(5, '/compact'), cmd(6, '在吗')]);
+    h.port.queueCompact({ failWith: new Error('boom') });
+    h.port.queueAsk({ chunks: ['在'] });
+
+    const result = await h.run();
+
+    expect(result).toEqual({ reason: 'aborted', processed: 2 });
+    expect(systemTexts(h)).toEqual(['压缩失败，稍后再试']);
+    expect(fieldsOf(h, 'command.failed')).toMatchObject({ name: 'compact', error: 'boom' });
+  });
+
+  it('drains without a receipt when shutdown lands during an in-flight compaction', async () => {
+    const h = makeHarness();
+    const gate = deferred();
+    const controller = new AbortController();
+    h.feed([cmd(5, '/compact')]);
+    h.port.queueCompact({ gate: gate.promise });
+    const run = h.run({ signal: controller.signal });
+    await flush();
+    expect(h.port.compactCalls).toHaveLength(1);
+
+    controller.abort(new Error('shutdown'));
+    gate.resolve();
+
+    // ask 阶段在途被停机打断：不计处理数、不发回执；重启后 /compact 照常处理
+    expect(await run).toEqual({ reason: 'aborted', processed: 0 });
+    expect(systemTexts(h)).toEqual([]);
+    expect(h.logLines.some((l) => l.event === 'command.failed')).toBe(false);
+  });
+
+  it('lets /stop cancel an in-flight compaction', async () => {
+    const h = makeHarness();
+    const gate = deferred();
+    h.feed([cmd(5, '/compact'), cmd(6, '/stop')]);
+    h.port.queueCompact({ gate: gate.promise });
+    const run = h.run();
+    await flush();
+
+    gate.resolve();
+    expect(await run).toEqual({ reason: 'aborted', processed: 2 });
+
+    expect(systemTexts(h)).toEqual(['已停止']);
+    expect(fieldsOf(h, 'pipeline.message-cancelled')).toMatchObject({ phase: 'ask' });
+    expect(h.logLines.some((l) => l.event === 'command.compact-done')).toBe(false);
+  });
+});
+
+describe('pipeline · /status preset display name (M8 step C)', () => {
+  it('awaits the async snapshot (preset name comes from an async resolve)', async () => {
+    const h = makeHarness(4, {
+      commandStatus: async () => ({ model: 'deepseek/chat', preset: '达菲鱼' }),
+    });
+    h.feed([cmd(5, '/status')]);
+
+    await h.run();
+
+    const [clock, ...rest] = systemTexts(h)[0]?.split('\n') ?? [];
+    expect(clock).toMatch(/^通道：正常（\d{2}:\d{2} 启动，已处理 0 条）$/);
+    expect(rest).toEqual(['模型：deepseek/chat', '人设：达菲鱼']);
   });
 });

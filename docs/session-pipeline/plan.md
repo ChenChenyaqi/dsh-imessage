@@ -15,7 +15,7 @@
 | `src/core/router/pipeline.ts` | 总装：轮询调度、单条状态机、失败分层、崩溃语义 |
 | `src/core/stores/atomic.ts` `state-store.ts` | state.json 原子读写与损坏恢复 |
 | `src/core/types/state.ts` | ChannelState 契约（cursor/seenIds/sessions）+ recordBinding 等纯函数 |
-| `src/core/types/dsh.ts` | DshPort 契约（createSession / getSessionStatus / ask 流），M3 用 fake 驱动、M4 接真货 |
+| `src/core/types/dsh.ts` | DshPort 契约（createSession / getSessionStatus / ask 流；M8 增 archiveSession / compactSession），M3 用 fake 驱动、M4 接真货 |
 
 ## 1. 预绑定事务（防孤儿会话；吸收 dsh-im 重复建会话教训，砍掉 fence/多 bot 复杂度）
 
