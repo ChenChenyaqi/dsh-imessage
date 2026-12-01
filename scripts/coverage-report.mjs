@@ -40,10 +40,11 @@ const KNOWN_SKIP = [
   { file: 'host/channel.ts', line: 354, why: 'default media loader: real fs/sips IO (tests inject fake media loader)' },
   { file: 'host/channel.ts', line: 365, why: 'default deliverToolFs: real readFile/stat for the deliver tool (tests inject fake)' },
   { file: 'host/rpc.ts', line: 126, why: 'defensive fallback: missing host header' },
-  { file: 'host/dsh-port.ts', line: 274, why: 'defensive fallback: abort signal without reason' },
+  { file: 'host/dsh-port.ts', line: 464, why: 'defensive fallback: abort signal without reason' },
   { file: 'identity/peer-registry.ts', line: 38, why: 'defensive break: Map non-empty whenever size exceeds cap (TS narrowing)' },
-  { file: 'host/dsh-port.ts', line: 436, why: 'defensive fallback: malformed turn/end error event' },
+  { file: 'host/dsh-port.ts', line: 467, why: 'defensive fallback: malformed turn/end error event' },
   { file: 'core/router/pipeline.ts', line: 171, why: 'defensive: abort always carries a reason' },
+  { file: 'host/dsh-port.ts', line: 313, why: 'defensive fallback: abort signal without reason (compaction race)' },
   { file: 'core/router/pipeline.ts', line: 622, why: 'defensive: task promises never reject by construction (every path returns an outcome); safety net against unhandled rejections crashing the host' },
   { file: 'host/index.ts', line: 111, why: 'defensive catch: volatile listener throw is host-bounded' },
 ];

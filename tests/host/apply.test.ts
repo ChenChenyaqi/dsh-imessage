@@ -203,8 +203,11 @@ describe('apply · volatile config', () => {
       apply(made.ctx as never, { locale: 'zh', allowlist: [] }, { probe: failingProbe });
       for (const dispose of made.disposers) void dispose();
       const calls = vi.mocked(startImessageChannel).mock.calls;
-      return (calls.at(-1)?.[1] as unknown as { services: Record<string, unknown> }).services
-        .compaction;
+      const services = (calls.at(-1)?.[1] as unknown as { services: Record<string, unknown> })
+        .services;
+      // 接缝是取值函数：每次调用现取（服务可能晚于插件激活）
+      const accessor = services.compaction as () => unknown;
+      return typeof accessor === 'function' ? accessor() : accessor;
     };
     const good = { compactNow: async () => null };
     expect(wired({ compaction: good })).toBe(good);

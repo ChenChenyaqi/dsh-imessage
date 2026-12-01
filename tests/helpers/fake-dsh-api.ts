@@ -93,7 +93,7 @@ export interface FakeDshHost {
     };
     /** M8 /compact：compaction 服务最小 fake（服务本体；观测面在 host 顶层
      *  compactionFake，dropService 模拟老宿主）。 */
-    readonly compaction: HostCompactionService | undefined;
+    readonly compaction: () => HostCompactionService | undefined;
     /** M7 身份上下文：照官方形状的 systemPrompt 最小 fake（服务本体；
      *  观测面在 host 顶层 systemPromptFake，dropService 模拟老宿主）。 */
     readonly systemPrompt: HostSystemPromptService | undefined;
@@ -143,6 +143,8 @@ export interface FakeDshHost {
     holdNext(gate: Promise<void>): void;
     /** 模拟老宿主：服务缺席（/compact 回「不支持」）。 */
     dropService(): void;
+    /** 服务激活（真机上 compaction-basic 晚于插件激活；按调用现取即可见）。 */
+    restoreService(): void;
   };
   /** preset 显示名（P4：resolve 带 name ?? id）。 */
   setPresetName(id: string, name: string): void;
@@ -471,10 +473,22 @@ export function makeFakeDshHost(): FakeDshHost {
         setupRan: false,
       });
       servicesMeta.lastCreateMeta = input.meta as Record<string, unknown> | undefined;
+      const fakeSession = {
+        id: sessionId,
+        // 官方 Session.append(type, data)：UI 的 presetForSession 读这条日志
+        append(type: string, data: Record<string, unknown>) {
+          log.push({ kind: 'session.append', sessionId, type, data });
+        },
+      } as unknown as HostSessionObject;
       if (typeof input.setup === 'function') {
-        // 真宿主事实：setup 在注册表发布前执行（组合挂载的唯一时机）
-        await input.setup({ fake: 'agent-context' } as never);
-        const row = log[log.length - 1] as (typeof log)[number] & { setupRan?: boolean };
+        // 真宿主事实：setup 在注册表发布前执行（组合挂载的唯一时机），且在
+        // session/created 之后——官方 AgentSetup(agentCtx, agent) 两参，这里
+        // 先给一个只带 session 的本体（setup 只会用到 agent.session）
+        await input.setup({ fake: 'agent-context' } as never, { session: fakeSession });
+        // setup 可能往日志里追加（如 agent-preset/selected 记账），按 id 回找 create 行
+        const row = log.find(
+          (entry) => entry.kind === 'agents.create' && entry.sessionId === sessionId,
+        ) as (typeof log)[number] & { setupRan?: boolean };
         if (row && 'setupRan' in row) row.setupRan = true;
       }
       const record: AgentRecord = {
@@ -485,12 +499,13 @@ export function makeFakeDshHost(): FakeDshHost {
         status: 'idle',
         turn: 0,
       };
-      const fakeSession = { id: sessionId } as unknown as HostSessionObject;
       // 真宿主事实：get 返回的对象即增强 Agent 本体（= handle.agent），
       // 官方类型只承诺 {id}；fake 同样在本体上直接挂 id
-      const agent: HostAgent & { id: HostSessionId } = {
+      const agent: HostAgent & { id: HostSessionId; ctx: unknown } = {
         id: sessionId,
         session: fakeSession,
+        // 官方 Agent.ctx：agent 作用域的 Context（预设组 serviceFor 据此定位隔离域）
+        ctx: { fake: 'agent-scope' },
         get status() {
           return record.status;
         },
@@ -636,7 +651,7 @@ export function makeFakeDshHost(): FakeDshHost {
       mount(ctx: unknown, id: string): Promise<unknown>;
     };
     systemPrompt: HostSystemPromptService | undefined;
-    compaction: HostCompactionService | undefined;
+    compaction: () => HostCompactionService | undefined;
   } = {
     agents: agentsService,
     workspaceRegistry,
@@ -648,9 +663,7 @@ export function makeFakeDshHost(): FakeDshHost {
       // dropService() 后 = 模拟老宿主（无该服务，可选探测降级）
       return promptServiceActive ? systemPromptService : undefined;
     },
-    get compaction() {
-      return compactionActive ? compactionService : undefined;
-    },
+    compaction: () => (compactionActive ? compactionService : undefined),
   };
   // M8 /compact：compaction 服务 fake（runMaintenance 维度不模拟——
   // 适配层只透传活 agent 与 signal）
@@ -751,6 +764,9 @@ export function makeFakeDshHost(): FakeDshHost {
       },
       dropService() {
         compactionActive = false;
+      },
+      restoreService() {
+        compactionActive = true;
       },
     },
     setPresetName(id, name) {

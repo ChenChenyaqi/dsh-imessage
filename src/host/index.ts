@@ -167,8 +167,10 @@ export function apply(ctx: Context, config: Config, overrides: Partial<ChannelEn
     ...(toolsService(ctx) === undefined ? {} : { tools: toolsService(ctx)! }),
     // prompt 组装服务同款动态获取（M7）：老宿主无 = 不注入身份段
     ...(systemPromptService(ctx) === undefined ? {} : { systemPrompt: systemPromptService(ctx)! }),
-    // 压缩服务同款动态获取（M8 /compact）：老宿主无 = 回「不支持」，聊天不受影响
-    ...(compactionService(ctx) === undefined ? {} : { compaction: compactionService(ctx)! }),
+    // 压缩服务（M8 /compact）：动态获取且**按调用现取**（取值函数）——真机事实：
+    // compaction-basic 激活晚于本插件，apply 期 ctx.get 还是 undefined；
+    // 老宿主无该服务 = 回「不支持」，聊天不受影响
+    compaction: () => compactionService(ctx),
   };
   const env: ChannelEnv = {
     services,

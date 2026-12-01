@@ -884,17 +884,26 @@ describe('channel · /new /compact through the assembled channel (M8 step C)', (
     expect(env.host.compactionFake.calls).toHaveLength(1);
   }, 8000);
 
-  it('answers unsupported when the host has no compaction service', async () => {
+  it('answers unsupported without a compaction service, and picks it up once it activates', async () => {
+    // 真机事实：compaction-basic 激活晚于本插件，服务必须按调用现取——
+    // 通道启动后才「激活」的服务也要能用
     const env = makeEnv();
     env.host.compactionFake.dropService();
     const channel = env.start();
     await waitFor(() => env.logLines.some((l) => l.event === 'pipeline.cursor-initialized'), 1000);
-    env.insertAfterStart('/compact', 'CMD-COMPACT');
+    env.insertAfterStart('/compact', 'CMD-COMPACT-1');
     await waitFor(() => env.sender.sent.length > 0, 5000);
+    env.host.compactionFake.restoreService();
+    env.host.scriptCompaction({ seqs: 2, tokens: 50 });
+    env.insertAfterStart('/compact', 'CMD-COMPACT-2');
+    await waitFor(() => env.sender.sent.length > 1, 5000);
     await channel.stop();
 
-    expect(env.sender.sent[0]?.text).toBe('当前宿主不支持压缩');
-    expect(env.host.compactionFake.calls).toHaveLength(0);
+    expect(env.sender.sent.map((s) => s.text)).toEqual([
+      '当前宿主不支持压缩',
+      '已压缩 2 条较早消息（约 50 tokens）',
+    ]);
+    expect(env.host.compactionFake.calls).toHaveLength(1);
   }, 8000);
 
   it('shows the preset display name in /status when the preset table has one', async () => {

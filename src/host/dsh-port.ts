@@ -26,6 +26,7 @@ import type {
 } from '@/core/types/dsh';
 import type {
   HostAgent,
+  HostCreateAgentInput,
   HostImageBlock,
   HostMessageId,
   HostSessionId,
@@ -71,6 +72,10 @@ export interface HostAgentPresetsService {
   resolve(id?: string): Promise<{ readonly id: string; readonly name?: string }>;
   /** 把预设组合挂到 agent 上下文（人设生效的唯一路径）。 */
   mount(agentContext: unknown, id: string): Promise<unknown>;
+  /** 读 Agent 隔离预设组内提供的服务（官方 serviceFor(agent, name)；靠 agent.ctx
+   *  定位预设组）。web-app 等组合把压缩后端挂在预设组里、宿主平面 disabled，
+   *  /compact 必须经这里拿。老宿主无此方法 = 回「不支持」。 */
+  serviceFor?(agent: { ctx?: unknown }, name: string): unknown;
 }
 
 /** compaction 服务最小面（M8 /compact；无该服务的宿主上 undefined =
@@ -103,8 +108,10 @@ export interface DshPortServices {
   readonly tools?: HostToolsService;
   /** 可选：prompt 组装服务（老宿主无 = 不注入身份段，M7）。 */
   readonly systemPrompt?: HostSystemPromptService;
-  /** 可选：压缩服务（老宿主无 = /compact 回「不支持」，M8）。 */
-  readonly compaction?: HostCompactionService;
+  /** 可选：压缩服务取值函数（老宿主无 = /compact 回「不支持」，M8）。
+   *  必须按调用现取：真机事实 compaction-basic 依赖 llm/tokenMeter/sessions，
+   *  激活晚于本插件，而 ctx.get 只回 ACTIVE 实现——apply 期捕获会永远是空。 */
+  readonly compaction?: () => HostCompactionService | undefined;
 }
 
 /** 单次 ask 的收口上限：宿主走失 turn/end 时兜底，防单条消息永久堵死通道。 */
@@ -155,7 +162,7 @@ export function makeDshPort(deps: DshPortDeps): DshPort {
     // 源码事实：api 层 composeAgent 等价物；任何失败都降级为无预设创建
     // （预设是体验项，不许炸通道），warn 留痕。
     let agentPreset: string | undefined;
-    let setup: ((agentContext: unknown) => Promise<void>) | undefined;
+    let setup: HostCreateAgentInput['setup'];
     if (input.preset !== undefined && input.preset !== '') {
       const presets = services.agentPresets;
       if (presets === undefined) {
@@ -164,8 +171,12 @@ export function makeDshPort(deps: DshPortDeps): DshPort {
         try {
           const resolved = (await presets.resolve(input.preset)).id;
           agentPreset = resolved;
-          setup = async (agentContext) => {
+          setup = async (agentContext, agent) => {
             await presets.mount(agentContext, resolved);
+            // 持久记账（官方 session controller 同款）：UI 的 presetForSession 读会话
+            // 日志的 agent-preset/selected，不是头部 meta——缺它的空白会话会被桌面端
+            // 用默认预设覆盖（真机 2026-12-01：/new 建的会话被切成 standard）
+            agent.session.append('agent-preset/selected', { agentPreset: resolved });
           };
         } catch (error) {
           deps.log?.warn('preset-resolve-failed', {
@@ -182,7 +193,7 @@ export function makeDshPort(deps: DshPortDeps): DshPort {
       meta: { cwd: absolute, ...(agentPreset === undefined ? {} : { agentPreset }) },
       // 探针事实：create 必带 agentOptions，无默认兜底
       agentOptions: services.agentDefaultModel.currentSelection(),
-      ...(setup === undefined ? {} : { setup: setup as never }),
+      ...(setup === undefined ? {} : { setup }),
     });
     try {
       await workspace.attachSession(sessionId as HostSessionId);
@@ -313,16 +324,33 @@ export function makeDshPort(deps: DshPortDeps): DshPort {
     });
   }
 
+  /** 预设组内的压缩后端（真机事实 2026-12-01：web-app 组合把 compaction-basic
+   *  在宿主平面 disabled，预设用 cordis:group + isolate 自己挂——根 ctx 上
+   *  ctx.get('compaction') 永远空）。官方口子 agentPresets.serviceFor(agent,
+   *  name) 读 Agent 隔离预设组内的服务；结构探测同 compactionService。 */
+  function scopedCompaction(agent: HostAgent): HostCompactionService | undefined {
+    const service = services.agentPresets?.serviceFor?.(agent as { ctx?: unknown }, 'compaction');
+    if (service === undefined || typeof service !== 'object') return undefined;
+    const candidate = service as { compactNow?: unknown };
+    return typeof candidate.compactNow === 'function'
+      ? (candidate as HostCompactionService)
+      : undefined;
+  }
+
   /** /compact：活上下文（带 runMaintenance）→ compactNow；结果与预期失败
    *  （name === 'ManualCompactionError'）映射为 CompactOutcome，调用方只做
-   *  文案映射。无 compaction 服务 = unsupported（老宿主降级纪律）。 */
+   *  文案映射。服务先看宿主平面，再看 Agent 的预设组；两处都无 = unsupported。 */
   async function compactSession(
     sessionId: SessionId,
     signal?: AbortSignal,
   ): Promise<CompactOutcome> {
-    const compaction = services.compaction;
-    if (compaction === undefined) return { kind: 'unsupported' };
+    const hostPlane = services.compaction?.();
+    if (hostPlane === undefined && services.agentPresets?.serviceFor === undefined) {
+      return { kind: 'unsupported' };
+    }
     const agent = await acquireAgent(sessionId);
+    const compaction = hostPlane ?? scopedCompaction(agent);
+    if (compaction === undefined) return { kind: 'unsupported' };
     const operationSignal = signal ?? new AbortController().signal;
     try {
       const result = await raceAbort(
