@@ -25,6 +25,9 @@ export interface AskScript {
   readonly checkAbort?: boolean;
   /** 全部 chunk 产出后回调（测试用：在"刚处理完一条"的时机制造中止）。 */
   readonly onEnd?: () => void;
+  /** 首 chunk 前的在途等待（M8 Step B：模拟「模型首字未出」；真实语义 =
+   *  在途 abort → 抛 signal.reason）。 */
+  readonly gate?: Promise<void>;
 }
 
 export interface FakeDshPort extends DshPort {
@@ -40,6 +43,25 @@ export interface FakeDshPort extends DshPort {
   queueAsk(script: AskScript): void;
   /** 给 createSession 加延迟（并发窗口测试）。 */
   setCreateDelay(ms: number): void;
+}
+
+/** gate 与 signal abort 竞速；abort 先到则抛 reason（监听器用完即卸）。 */
+function raceAbort(gate: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+  if (signal === undefined) return gate;
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    gate.then(
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      (err: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 export function makeFakeDshPort(): FakeDshPort {
@@ -93,6 +115,9 @@ export function makeFakeDshPort(): FakeDshPort {
       askCalls.push(input);
       const script = scripts.shift() ?? { chunks: ['(fake)'] };
       return (async function* () {
+        // 在途等待：与 abort 竞速（真实 port：等待首字时被取消 → 立即抛
+        // signal.reason，不等模型）；放行后再按 chunk 边界查 abort
+        if (script.gate !== undefined) await raceAbort(script.gate, input.signal);
         if (script.checkAbort !== false && input.signal?.aborted) {
           throw input.signal.reason ?? new Error('aborted');
         }
