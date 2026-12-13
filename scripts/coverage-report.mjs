@@ -47,6 +47,11 @@ const KNOWN_SKIP = [
   { file: 'host/dsh-port.ts', line: 313, why: 'defensive fallback: abort signal without reason (compaction race)' },
   { file: 'core/router/pipeline.ts', line: 622, why: 'defensive: task promises never reject by construction (every path returns an outcome); safety net against unhandled rejections crashing the host' },
   { file: 'host/index.ts', line: 111, why: 'defensive catch: volatile listener throw is host-bounded' },
+  { file: 'core/companion/motives.ts', line: 137, why: 'defensive fallback: DAY_PHASES tiles the full 24h (test asserts no gaps), find cannot miss' },
+  { file: 'core/companion/motives.ts', line: 155, why: 'defensive fallback pool: every phase has at least one non-image motive, empty candidates unreachable' },
+  { file: 'core/companion/motives.ts', line: 163, why: 'defensive fallback: weighted roll loop always hits within float precision (path tested via loop return)' },
+  { file: 'core/companion/scheduler.ts', line: 92, why: 'defensive fallback: PHASE_STRETCH covers all 8 phase ids' },
+  { file: 'core/relay/detect.ts', line: 118, why: 'defensive: Map has at least one key whenever size >= cap, next() cannot be done' },
 ];
 
 const sections = [];

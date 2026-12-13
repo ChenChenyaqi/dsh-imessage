@@ -229,9 +229,11 @@ timer/mood/counters/安静钟）——B 的冷落不该影响 A 的节奏；绑�
 
 ## 分步交付（一步一交付，check 绿即停）
 
-- **Step A 纯逻辑**（零宿主零 IO）：`core/companion/` 四件套 + state 归一化
-  + wake prompt + `core/relay/detect.ts` 状态机 + 单测（含 every 硬上限、
-  forced 中性、decay 数学断言旁写算式——测试纪律）。
+- **Step A 纯逻辑 ✅（2026-12-13，TDD）**：`core/companion/` 五件套
+  （config/scheduler/motives/mood/state）+ `core/relay/detect.ts` 状态机 +
+  单测 80 个（数学断言旁写算式；硬上限/forced 中性/decay 已验）。
+  check 绿；分支覆盖 96.87%（基线 93%）；5 个数学不可达防御分支登记
+  KNOWN_SKIP。
 - **Step B companion 上线**：controller（timer/noteUserMessage/持久化）+
   channel 装配（busy 检查、热更、stop 排空）+ Config schema companion 块 +
   设置页卡片（开关/夜间窗口/上限/间隔/立即唤醒）+ `/status` 第四行 +
