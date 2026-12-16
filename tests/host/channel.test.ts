@@ -14,7 +14,7 @@
 //   state 落盘（cursor/seenIds/binding）——组装正确性的集成证据
 // - Config schema（schemastery）：默认值与非法值拒绝（D9）
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -73,6 +73,8 @@ interface EnvOptions {
   companion?: Record<string, unknown>;
   /** M9 companion 排程 fake（不注入 = 真定时器，测试只验 armed 态）。 */
   setTimer?: (ms: number, fn: () => void) => () => void;
+  /** M9 贴纸目录列举 fake（不注入 = 真读 paths.stickersDir）。 */
+  stickers?: { list(): string[] };
 }
 
 function makeEnv(options: EnvOptions = {}) {
@@ -86,6 +88,7 @@ function makeEnv(options: EnvOptions = {}) {
     companionStateFile: join(root, 'companion.json'),
     logDir: join(root, 'logs'),
     conversationsDir: join(root, 'conversations'),
+    stickersDir: join(root, 'stickers'),
   };
   const logLines: Array<Record<string, unknown>> = [];
   const sink: LogSink = (line) => logLines.push(JSON.parse(line) as Record<string, unknown>);
@@ -136,6 +139,7 @@ function makeEnv(options: EnvOptions = {}) {
                 return () => timers.delete(id);
               },
             }),
+        ...(options.stickers === undefined ? {} : { stickers: options.stickers }),
         // 真 sleep（1ms 宏任务）：no-op sleep 会让空转轮询饿死事件循环，
         // stop() 永远排不上队；1ms 间隔已足够快
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -563,6 +567,7 @@ describe('channel · hot config update', () => {
           root,
           stateFile: join(root, 'state.json'),
           companionStateFile: join(root, 'companion.json'),
+          stickersDir: join(root, 'stickers'),
           logDir: join(root, 'logs'),
           conversationsDir: join(root, 'conversations'),
         },
@@ -1227,6 +1232,103 @@ describe('channel · M9 relay assembly', () => {
 
     const dump = JSON.stringify(env.logLines);
     expect(dump).not.toContain('私密提醒内容');
+    await channel.stop();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M9 贴纸集：目录 → guidance → M7 管道注册（Step D，分叉⑥α）
+// ---------------------------------------------------------------------------
+
+describe('channel · M9 sticker assembly', () => {
+  /** 与 companion/relay 用例同款预绑定。 */
+  function preboundEnv(options: Parameters<typeof makeEnv>[0] = {}) {
+    const env = makeEnv(options);
+    saveState(
+      env.paths.stateFile,
+      recordBinding(makeChannelState(), '+8613800000000', asSessionId('imessage-prebound')),
+    );
+    return env;
+  }
+
+  function assemblyOf(
+    sessionId: string,
+  ): Parameters<ReturnType<typeof makeEnv>['host']['systemPromptFake']['resolve']>[0] {
+    return { agent: { session: { id: sessionId } } } as never;
+  }
+
+  it('publishes sticker guidance for bound sessions when the directory has files', async () => {
+    const env = preboundEnv({ stickers: { list: () => ['cat.gif', 'dog.png'] } });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'sticker.published'), 2000);
+
+    expect(env.logLines).toContainEqual(
+      expect.objectContaining({
+        event: 'sticker.published',
+        sessionId: 'imessage-prebound',
+        count: 2,
+      }),
+    );
+    // guidance 真进了 prompt 管道（M7 同款验收法：resolve 组装现场）
+    const text = env.host.systemPromptFake.resolve(assemblyOf('imessage-prebound'));
+    expect(text).toContain('cat.gif');
+    expect(text).toContain(env.paths.stickersDir);
+    await channel.stop();
+  });
+
+  it('publishes nothing when the directory is empty (feature absent, no log)', async () => {
+    const env = preboundEnv({ stickers: { list: () => [] } });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'channel.started'), 2000);
+
+    expect(env.logLines.some((l) => l.event === 'sticker.published')).toBe(false);
+    // peer note 仍在（M7 正常），但贴纸段不得出现
+    const text = env.host.systemPromptFake.resolve(assemblyOf('imessage-prebound'));
+    expect(text).not.toContain('表情包');
+    await channel.stop();
+  });
+
+  it('default binding reads the real stickers directory under the data root', async () => {
+    // 不注入 stickers：默认 readdirSync(paths.stickersDir)——临时数据根里放一个文件
+    const env = preboundEnv();
+    mkdirSync(env.paths.stickersDir, { recursive: true });
+    writeFileSync(join(env.paths.stickersDir, 'wave.gif'), 'fake-bytes');
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'sticker.published'), 2000);
+
+    expect(env.logLines).toContainEqual(
+      expect.objectContaining({ event: 'sticker.published', count: 1 }),
+    );
+    await channel.stop();
+  });
+
+  it('unregisters the sticker context on stop', async () => {
+    const env = preboundEnv({ stickers: { list: () => ['cat.gif'] } });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'sticker.published'), 2000);
+    await channel.stop();
+
+    expect(env.host.systemPromptFake.disposed).toContain('dsh-imessage:stickers');
+  });
+
+  it('publishes for a newly bound session (first binding)', async () => {
+    const env = preboundEnv({
+      stickers: { list: () => ['cat.gif'] },
+      config: { allowlist: ['+8613800000000', '+8613900000000'], locale: 'zh', intervalMs: 1 },
+    });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'channel.started'), 2000);
+
+    // 新号码首条消息建会话 → 新绑定也拿到贴纸 guidance
+    env.host.scriptReply({ text: '嗯' });
+    env.insertAfterStart('在吗', 'STICK-1', '+8613900000000');
+    await waitFor(
+      () =>
+        env.logLines.some(
+          (l) => l.event === 'sticker.published' && l.sessionId !== 'imessage-prebound',
+        ),
+      8000,
+    );
     await channel.stop();
   });
 });

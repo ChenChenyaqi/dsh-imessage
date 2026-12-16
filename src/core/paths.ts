@@ -8,7 +8,8 @@
 //   ├── state.json         cursor/seenIds/sessions（stores/state-store）
 //   ├── logs/
 //   │   └── imessage-YYYYMMDD.jsonl   按天滚动的结构化 JSONL 日志（log/jsonl）
-//   └── conversations/     每手机号一个工作区（routing，M3）
+//   ├── conversations/     每手机号一个工作区（routing，M3）
+//   └── stickers/          表情包集（M9：AI 可经 imessage_send_file 发送）
 //
 // 业务配置不入本目录：走 DSH 官方 Config schema → 存 profile（D9 决策）。
 
@@ -35,6 +36,8 @@ export interface Paths {
   logDir: string;
   /** 每个手机号一个会话工作区的父目录。 */
   conversationsDir: string;
+  /** M9 贴纸集目录（用户手动放置 gif/png/jpg/webp；启动时读一次）。 */
+  stickersDir: string;
 }
 
 /** 从 env（缺省为真实环境变量）解析出插件全部路径。 */
@@ -52,5 +55,6 @@ export function resolvePaths(env: PathEnv = process.env): Paths {
     companionStateFile: join(root, 'companion.json'),
     logDir: join(root, 'logs'),
     conversationsDir: join(root, 'conversations'),
+    stickersDir: join(root, 'stickers'),
   };
 }

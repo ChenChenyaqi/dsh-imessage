@@ -110,6 +110,7 @@
 | `/new` 后 AI「失忆」 | 预期：`router.session-archived` → `router.session-created reason:'rebind-command'` → `peer.published` 到新会话；旧会话在 DSH 归档区可恢复。没换成功看 `command.failed {name:'new'}` 的 `error` |
 | `/compact` 回「不支持」/「正忙」 | 不支持 = 宿主无 compaction 服务（`ctx.get('compaction')` 为空）；正忙 / 失败看 `command.compact-failed` 的 `code`（`busy` = 会话不在空闲或有另一轮压缩） |
 | 命令回执没收到 | 有 `command.done` 但没收到 → `command.receipt-failed`（回执发送失败）；`/status` 显示 `-` → `command.status-unavailable`（模型/人设快照抛错，已降级） |
+| 贴纸没生效 / AI 不发表情包 | `sticker.published` 有吗？没有 = `~/.dsh-imessage/stickers/` 空（支持 gif/png/jpg/webp，≤40 张，放好重启宿主）；有 = 数量对不对；AI 收到 guidance 却不发 = 模型选择（克制三防文案如此设计） |
 | 提醒到点没来（M9 relay） | 宿主里 AI 建的 schedule 到期投递是后台 turn：看 `relay.started` 装了没 → `relay.background-turn` 有 = 判别命中；接着 `relay.silent`（AI 回了 SKIP，设计内克制）还是 `relay.failed`（`unbound` = 会话没绑定/被归档；`deliver` = 发送失败）还是 `relay.delivered`（已发，去手机看）——`/stop` 对 relay 轮次无效（宿主发起的旁路，不在 inflight 表，回「没有在跑的任务」属预期） |
 | 主动关怀没动静（M9） | `channel.started` 的 `companionEnabled` 是 false？→ 设置页开开关；是 true 但没 `companion.armed` → 无绑定（先白名单收发一条消息建会话）；armed 但到点没发 → 依次看 `companion.wake-skipped` 的 `reason`（`deep-quiet`/`cooled-down`/`daily-cap`/`quiet-after-user` 都是设计内拒绝）、`companion.ask-failed`、`companion.deliver-failed`；回复了但没消息送达 → `companion.silent`（AI 自己回了 SKIP，设计内）；设置页「立即唤醒」没反应 → RPC 返回的 `reason`（`busy` = 有在途轮；`disabled` = 开关没开） |
 | 设置页保存失败（新加字段） | 宿主进程启动早于插件文件更新（Config schema 在宿主进程内注册，热换文件不重载）→ `set` 被拒 `Config field … is not volatile`。**重启宿主**即恢复；新版安装后本就应重启（e2e companion-save.spec 固化新 schema 保存闭环） |
@@ -169,6 +170,9 @@
   error}`（`unbound` = 绑定已消失的迟到投递；`deliver` = 发送失败，
   at-most-once 不重试，文本仍在宿主 session）。foreground 轮次不打点；
   正文永不入日志
+- 贴纸（M9 Step D）：`sticker.published {sessionId, count}`（启动全量 /
+  新会话首绑；**空目录不打点** = 功能不存在；目录启动读一次，增删贴纸
+  重启宿主生效）
 - 空批不打点（否则 2 秒一条心跳刷爆日志）；新增事件请遵守此原则
 
 ## 真机 e2e 纪律

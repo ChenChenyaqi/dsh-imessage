@@ -279,9 +279,23 @@ timer/mood/counters/安静钟）——B 的冷落不该影响 A 的节奏；绑�
     不重试，文本留在宿主 session）；SKIP/空文本 `relay.silent`
   - check 绿（76 文件 / 1003 测试；relay 单测 12 + channel 集成 6 +
     detect 补 1）；分支覆盖 95.92%
-- **Step D 贴纸（可裁剪）+ 文档**：贴纸目录 + guidance + M7 管道注册；
-  README「主动关怀」段、AGENTS 排查表（`/stop` 与 relay 交互行）、
-  PLAN / docs README 索引；真机验收。
+- **Step D 贴纸 + 文档 ✅（2026-12-16，TDD）**：
+  - `core/imessage/stickers.ts` 纯逻辑：filterStickerFiles（扩展名
+    gif/png/jpg/webp、非隐藏、排序、上限 40）+ buildStickerGuidance
+    （zh 硬编码；空集 = 空串 = 功能不存在）；发送复用既有
+    imessage_send_file（无新工具）
+  - `host/sticker-context.ts`：M7 管道同型注册（name
+    'dsh-imessage:stickers'，order 126 在身份段之后，interpolate false）；
+    registry 复用 PeerRegistry（publish 空 note = 清除）
+  - channel 装配：`paths.stickersDir`（数据根下 stickers/）、
+    ChannelEnv.stickers 注入面（默认 readdirSync）、启动全量 +
+    新会话首绑发布、stop 卸载；**启动读一次重启生效**（目录内容是
+    文件系统不是 Config，无热更——README 已写明）
+  - 事件 `sticker.published {sessionId, count}`（空集不打点）
+  - 文档：README「主动关怀」段 + 路线图 M9 ✅ + 推荐设置表、
+    PLAN/docs README 索引同步、AGENTS 事件清单与排查表
+  - check 绿（78 文件 / 1018 测试）；分支覆盖 95.90%
+  - **余：真机验收（下方 11 条）**
 
 ## 探针清单（实施前/中，真机）
 

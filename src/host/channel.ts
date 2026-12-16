@@ -12,6 +12,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { execFile } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
 import { readFile, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { readdirSync } from 'node:fs';
 import { promisify } from 'node:util';
 import type { Locale, TFunction } from '@/core/i18n';
 import { makeT } from '@/core/i18n';
@@ -43,6 +44,8 @@ import { buildPeerNote } from '@/core/identity/peer-note';
 import { PeerRegistry } from '@/core/identity/peer-registry';
 import { asSessionId } from '@/core/types/dsh';
 import { installPeerContext } from '@/host/peer-context';
+import { installStickerContext } from '@/host/sticker-context';
+import { buildStickerGuidance } from '@/core/imessage/stickers';
 import { installRelay } from '@/host/relay';
 import type { EnvProbe } from '@/core/imessage/env';
 import { makeDshPort } from '@/host/dsh-port';
@@ -88,6 +91,9 @@ export interface ChannelEnv {
   readonly media?: { load(attachments: readonly MessageAttachment[]): Promise<LoadImagesResult> };
   /** 外发暂存 IO（默认 node 真 fs；测试注入 fake，M6.2）。 */
   readonly outbound?: OutboundDeps;
+  /** M9 贴纸目录列举（默认 readdirSync(paths.stickersDir)；测试注入 fake）。
+   *  启动读一次、重启生效（目录内容无热更——文件系统不是 Config）。 */
+  readonly stickers?: { list(): string[] };
   /** 交付工具文件读依赖（默认 node 真 fs；测试注入 fake，M6.2）。 */
   readonly deliverToolFs?: {
     readFile(path: string): Promise<Uint8Array>;
@@ -242,6 +248,37 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
   const log: Logger = makeLogger({
     sink: env.logSink ?? makeFileSink(paths.logDir),
   });
+
+  // -- M9 贴纸集（分叉⑥α：目录 → guidance → M7 管道） ------------------
+  // 启动读一次（重启生效）；空目录 = guidance 空串 = 功能不存在（AI
+  // 不被告知用不了的能力，dsh-im 同款）。registry 复用 PeerRegistry
+  // 形态（publish 空 note = 清除，接口同构）。
+  const stickerFiles = (env.stickers ?? { list: () => listStickerDir(paths.stickersDir) }).list();
+  const stickerGuidance = buildStickerGuidance(stickerFiles, paths.stickersDir);
+  const stickers = new PeerRegistry();
+
+  function publishStickerNote(sessionId: string): void {
+    stickers.publish(asSessionId(sessionId), stickerGuidance);
+    // 空集不打点：没贴纸的部署没有「贴纸发布」这个事件（心跳纪律同款）
+    if (stickerGuidance === '') return;
+    log.info('sticker.published', { sessionId, count: stickerFiles.length });
+  }
+
+  /** 全量发布：遍历绑定表（装配完成后调，与 republishPeers 并排）。 */
+  function republishStickers(): void {
+    for (const binding of Object.values(loadState(paths.stateFile).sessions)) {
+      publishStickerNote(binding.sessionId);
+    }
+  }
+
+  /** 贴纸目录列举的 node 默认（readdirSync 失败 = 目录不存在 = 空集）。 */
+  function listStickerDir(dir: string): string[] {
+    try {
+      return readdirSync(dir);
+    } catch {
+      return [];
+    }
+  }
 
   // -- M7 身份上下文（分叉③α：启动全量 + 热更 + 新绑定） --------------
   // registry 是纯内存表，发布零 IO；称呼数据源 = live.contacts（Config），
@@ -423,6 +460,8 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
     // 完成（peerActive）后 router 才可能建会话，这里无需再挡。
     onSessionCreated: (conversationKey, sessionId) => {
       publishPeerNote(conversationKey, sessionId);
+      // M9 贴纸：新绑定同发 guidance（与 peer note 并排）
+      publishStickerNote(sessionId);
       // M9：新绑定进入 companion 调度（enabled 时 arm）
       controller.attach(conversationKey);
     },
@@ -592,8 +631,11 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
   // 身份上下文注册（M7）：无 systemPrompt 服务的老宿主 = no-op 降级。
   // 注册即激活发布时机（启动全量 + 热更 + 新绑定都只对着活注册发）。
   const uninstallPeerContext = installPeerContext(env.services.systemPrompt, peers);
+  // M9 贴纸：同一 systemPrompt 服务（老宿主缺服务 → no-op 降级同款）
+  const uninstallStickerContext = installStickerContext(env.services.systemPrompt, stickers);
   peerActive.current = true;
   republishPeers();
+  republishStickers();
   // M9 relay：宿主 schedule 后台轮次中继（判别/翻译见 host/relay.ts；
   // 交付与 companion 共用 deliverProactiveText——「非用户发起轮次」同底座）。
   // 恒装无开关：用户显式要的提醒到点必达（分叉①C 定案，不受 companion
@@ -662,6 +704,7 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
     controller.stop();
     uninstallDeliverTool();
     uninstallPeerContext();
+    uninstallStickerContext();
     uninstallRelay();
     channelAbort.abort();
     try {

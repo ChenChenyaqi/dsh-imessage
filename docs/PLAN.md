@@ -78,14 +78,16 @@ tmpdir 暂存纪律 + imessage_send_file 交付工具）、引用回复携带媒
 - α 终态状态机、五条命令语义与回执文案、探针清单、验收见
   `docs/commands/plan.md`
 
-### M9 · 主动关怀（开题规划已出，分叉待定案 → 实施排期）
+### M9 · 主动关怀（Steps A–D 完成，真机验收中）
 - spontaneous outreach：情绪/动机/安静时段（ac986877）；
   every 区间硬上限（a47098a5）、强制唤醒绕过安静窗且节奏中性
   （df8a26c3/0979ebeb）、slash 不重置安静钟（0e8b2969）
 - 主动外发可携带文件（ef0d2af6）；后台轮次（日程提醒）中继到绑定会话
   （0facfec5/d2132d01）
-- 复杂度高、与 DSH 后台任务机制耦合深：开题设计文档见
-  `docs/proactive-care/plan.md`（草案；分叉①–⑦待维护者定案）
+- 复杂度高、与 DSH 后台任务机制耦合深：设计定案与实施记录见
+  `docs/proactive-care/plan.md`（分叉①–⑦已定案 2026-12-13；Step A 纯
+  逻辑 + Step B companion 上线 + Step C relay 上线已完成合入
+  `feat/proactive-care`，Step D 贴纸集与文档已交付，余真机验收）
 
 ### 已覆盖、无需规划（对照 dsh-im v5.10.0 后提交）
 分段发送 + 拟人延迟（我们且已可配置）；显式白名单（bb96f094）；

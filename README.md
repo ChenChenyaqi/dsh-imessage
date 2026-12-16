@@ -105,6 +105,13 @@ dsh plugin --profile desktop add @chenchenyaqi/dsh-imessage-preset
 
 不认识的命令会回一句提示，同样不进 AI。`/new` 和 `/compact` 会等同号码在途回答发完再执行；想立刻换，先 `/stop` 再 `/new`。
 
+## 主动关怀（M9）
+两块能力，都只在白名单会话里生效：
+
+- **主动陪伴（companion）**：设置页开启后，AI 会安静一段时间后主动发消息——白天低频、深夜克制（有安静窗和每日上限，不会骚扰）；你回复后她会记着这份连接。`/status` 第四行显示下次主动消息的预计时间；设置页有「立即唤醒一次」按钮（不花每日额度、不打乱节奏）。
+- **提醒中继（relay）**：你让 AI「五分钟后提醒我」，到期后宿主投递的后台回复会自动转发到手机——到点必达，不受主动陪伴开关影响。
+- **表情包**：把 gif/png/jpg/webp 放进 `~/.dsh-imessage/stickers/`（≤40 张）重启宿主即可，AI 情绪到了会挑一张发。
+
 ## 安装问题排查
 
 见 [AGENTS.md](./AGENTS.md) 的日志速查表：按"链路断在哪"定位（`~/.dsh-imessage/logs/`），可以让 DSH 去查看这里的日志定位问题。
@@ -121,7 +128,7 @@ dsh plugin --profile desktop add @chenchenyaqi/dsh-imessage-preset
 | M6   | 媒体收发（收图 HEIC→JPEG · 发图发文件 · 引用回复）  | [x]  |
 | M7   | 身份上下文（称呼 · 对话来源）                        | [x]  |
 | M8   | 命令（`/new` `/stop` `/compact` `/status` `/help`）    | [x]  |
-| M9   | 主动关怀                                             | [ ]  |
+| M9   | 主动关怀（companion / relay / 贴纸）                 | [x]  |
 
 详见 [PLAN.md](./docs/PLAN.md)（里程碑路线图）、[docs/README.md](./docs/README.md)（需求设计索引：每个需求一个目录，固定 `plan.md`）与 [ARCHITECTURE.md](./docs/ARCHITECTURE.md)（dsh-im 解构参考，含已确认决策与风险对策）。
 
