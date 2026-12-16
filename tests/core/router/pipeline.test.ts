@@ -67,6 +67,9 @@ function makeHarness(
     collector?: import('@/core/router/pipeline').PipelineDeps['collector'];
     outbound?: import('@/core/router/pipeline').PipelineDeps['outbound'];
     commandStatus?: import('@/core/router/pipeline').PipelineDeps['commandStatus'];
+    onUserMessage?: import('@/core/router/pipeline').PipelineDeps['onUserMessage'];
+    onBusyChange?: import('@/core/router/pipeline').PipelineDeps['onBusyChange'];
+    companionLine?: import('@/core/router/pipeline').PipelineDeps['companionLine'];
   } = {},
 ): Harness {
   let state: ChannelStateDraft = makeChannelState();
@@ -133,6 +136,9 @@ function makeHarness(
     ...(over.collector === undefined ? {} : { collector: over.collector }),
     ...(over.outbound === undefined ? {} : { outbound: over.outbound }),
     ...(over.commandStatus === undefined ? {} : { commandStatus: over.commandStatus }),
+    ...(over.onUserMessage === undefined ? {} : { onUserMessage: over.onUserMessage }),
+    ...(over.onBusyChange === undefined ? {} : { onBusyChange: over.onBusyChange }),
+    ...(over.companionLine === undefined ? {} : { companionLine: over.companionLine }),
   } as Parameters<typeof runPipeline>[0];
 
   return {
@@ -2193,5 +2199,98 @@ describe('pipeline · /status preset display name (M8 step C)', () => {
     const [clock, ...rest] = systemTexts(h)[0]?.split('\n') ?? [];
     expect(clock).toMatch(/^通道：正常（\d{2}:\d{2} 启动，已处理 0 条）$/);
     expect(rest).toEqual(['模型：deepseek/chat', '人设：达菲鱼']);
+  });
+});
+
+describe('pipeline · companion hooks (M9 step B)', () => {
+  it('notifies onUserMessage per claimed message: commands flagged, plain messages not', async () => {
+    const seen: Array<{ key: string; command: boolean }> = [];
+    const h = makeHarness(6, {
+      onUserMessage: (key, options) => seen.push({ key, command: options.command }),
+    });
+    h.feed([R5({ text: '在吗' }), makeRow({ rowid: 6, guid: 'm6', text: '/status' })]);
+
+    await h.run();
+
+    // 命令消息（含 /status 回执路径）command=true：companion 不重置安静钟
+    expect(seen).toEqual([
+      { key: '+8613800000000', command: false },
+      { key: '+8613800000000', command: true },
+    ]);
+  });
+
+  it('does not call onUserMessage for skipped (non-allowlisted) rows', async () => {
+    const seen: Array<{ key: string; command: boolean }> = [];
+    const h = makeHarness(5, {
+      onUserMessage: (key, options) => seen.push({ key, command: options.command }),
+    });
+    h.feed([
+      R5({
+        text: '陌生人',
+        handleText: '+8613900000000',
+        chatGuid: 'iMessage;-;+8613900000000',
+      }),
+    ]);
+
+    await h.run();
+
+    expect(seen).toEqual([]);
+  });
+
+  it('signals busy transitions around the per-key task lifetime', async () => {
+    const busyLog: Array<{ key: string; busy: boolean }> = [];
+    const h = makeHarness(6, {
+      onBusyChange: (key, busy) => busyLog.push({ key, busy }),
+    });
+    // 同 key 两条：入队两次（0→1 只通知一次 true），串行完成后一次 false
+    h.feed([R5({ text: '在吗' }), makeRow({ rowid: 6, guid: 'm6', text: '还在吗' })]);
+    h.port.queueAsk({ chunks: ['你好'] });
+    h.port.queueAsk({ chunks: ['在'] });
+
+    await h.run();
+
+    // 算式：两次入队（0→1、1→2）只有首次通知 true；两次终态只有末次（1→0）通知 false
+    expect(busyLog).toEqual([
+      { key: '+8613800000000', busy: true },
+      { key: '+8613800000000', busy: false },
+    ]);
+  });
+
+  it('inline command receipts do not mark the key busy', async () => {
+    const busyLog: Array<{ key: string; busy: boolean }> = [];
+    const h = makeHarness(5, {
+      onBusyChange: (key, busy) => busyLog.push({ key, busy }),
+    });
+    h.feed([R5({ text: '/status' })]);
+
+    await h.run();
+
+    // /status 是内联回执：不入 per-key 队列，busy 信号全程不触发
+    expect(busyLog).toEqual([]);
+  });
+});
+
+describe('pipeline · /status companion line (M9 step B)', () => {
+  it('appends the companion line for the asking key when provided', async () => {
+    const h = makeHarness(5, {
+      companionLine: (key) => `主动：开（${key}）`,
+    });
+    h.feed([cmd(5, '/status')]);
+
+    await h.run();
+
+    const lines = systemTexts(h)[0]?.split('\n') ?? [];
+    expect(lines).toHaveLength(4);
+    expect(lines[3]).toBe('主动：开（+8613800000000）');
+  });
+
+  it('keeps the three-line receipt when companionLine is not injected', async () => {
+    const h = makeHarness(5);
+    h.feed([cmd(5, '/status')]);
+
+    await h.run();
+
+    const lines = systemTexts(h)[0]?.split('\n') ?? [];
+    expect(lines).toHaveLength(3);
   });
 });

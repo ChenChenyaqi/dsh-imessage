@@ -248,6 +248,7 @@ describe('settings card · mounted', () => {
         { op: 'set', path: ['maxChunks'], value: 8 },
         { op: 'set', path: ['delayFactor'], value: 1 },
         { op: 'set', path: ['contacts'], value: {} },
+        { op: 'set', path: ['companion'], value: { enabled: false } },
       ],
     ]);
     app.unmount();
@@ -301,6 +302,7 @@ describe('settings card · mounted', () => {
         { op: 'set', path: ['maxChunks'], value: 8 },
         { op: 'set', path: ['delayFactor'], value: 1 },
         { op: 'set', path: ['contacts'], value: {} },
+        { op: 'set', path: ['companion'], value: { enabled: false } },
       ],
     ]);
     app.unmount();

@@ -25,13 +25,13 @@ export interface ConversationState {
   readonly lastDeliveredAt: number | null;
   /** 有主动消息在等回复（epoch ms；对方回复时清零）。 */
   readonly pendingSince: number | null;
+  /** 该 key 的下次唤醒（epoch ms；null = 未安排）。 */
+  readonly nextWakeAt: number | null;
 }
 
-/** 整个 companion 的持久化状态。 */
+/** 整个 companion 的持久化状态（per-key 调度：无全局 nextWakeAt）。 */
 export interface CompanionState {
   readonly conversations: Readonly<Record<string, ConversationState>>;
-  /** 下次全局唤醒（epoch ms；null = 未安排）。 */
-  readonly nextWakeAt: number | null;
 }
 
 /** 新会话的初始 entry（now 用于计数器的日期键）。 */
@@ -43,12 +43,13 @@ export function createConversationState(now: Date | number = Date.now()): Conver
     lastWakeAt: null,
     lastDeliveredAt: null,
     pendingSince: null,
+    nextWakeAt: null,
   };
 }
 
 /** 空状态。 */
 export function createCompanionState(): CompanionState {
-  return { conversations: {}, nextWakeAt: null };
+  return { conversations: {} };
 }
 
 function normalizeTimestamp(value: unknown): number | null {
@@ -80,6 +81,7 @@ function normalizeConversation(value: unknown, now: Date): ConversationState | n
     lastWakeAt: normalizeTimestamp(raw['lastWakeAt']),
     lastDeliveredAt: normalizeTimestamp(raw['lastDeliveredAt']),
     pendingSince: normalizeTimestamp(raw['pendingSince']),
+    nextWakeAt: normalizeTimestamp(raw['nextWakeAt']),
   };
 }
 
@@ -98,10 +100,8 @@ export function normalizeCompanionState(value: unknown): CompanionState {
       if (normalized !== null) conversations[key] = normalized;
     }
   }
-  const nextWakeAt = normalizeTimestamp(raw['nextWakeAt']);
-  return { conversations, nextWakeAt };
+  return { conversations };
 }
-
 /**
  * 不可变更新一个 conversation 的 entry（不存在则新建再改）。
  * 返回整个新 state；controller 持引用替换。

@@ -110,6 +110,8 @@
 | `/new` 后 AI「失忆」 | 预期：`router.session-archived` → `router.session-created reason:'rebind-command'` → `peer.published` 到新会话；旧会话在 DSH 归档区可恢复。没换成功看 `command.failed {name:'new'}` 的 `error` |
 | `/compact` 回「不支持」/「正忙」 | 不支持 = 宿主无 compaction 服务（`ctx.get('compaction')` 为空）；正忙 / 失败看 `command.compact-failed` 的 `code`（`busy` = 会话不在空闲或有另一轮压缩） |
 | 命令回执没收到 | 有 `command.done` 但没收到 → `command.receipt-failed`（回执发送失败）；`/status` 显示 `-` → `command.status-unavailable`（模型/人设快照抛错，已降级） |
+| 主动关怀没动静（M9） | `channel.started` 的 `companionEnabled` 是 false？→ 设置页开开关；是 true 但没 `companion.armed` → 无绑定（先白名单收发一条消息建会话）；armed 但到点没发 → 依次看 `companion.wake-skipped` 的 `reason`（`deep-quiet`/`cooled-down`/`daily-cap`/`quiet-after-user` 都是设计内拒绝）、`companion.ask-failed`、`companion.deliver-failed`；回复了但没消息送达 → `companion.silent`（AI 自己回了 SKIP，设计内）；设置页「立即唤醒」没反应 → RPC 返回的 `reason`（`busy` = 有在途轮；`disabled` = 开关没开） |
+| 设置页保存失败（新加字段） | 宿主进程启动早于插件文件更新（Config schema 在宿主进程内注册，热换文件不重载）→ `set` 被拒 `Config field … is not volatile`。**重启宿主**即恢复；新版安装后本就应重启（e2e companion-save.spec 固化新 schema 保存闭环） |
 | 插件没启动 | 有 `channel.started` 吗？没有看 `channel.probe-failed` 的 `disk`/`automation` |
 | 启动配置没生效 | `channel.started` 的 `allowlistCount` / `intervalMs` / `cursor` |
 | 退出时丢消息 | `channel.stop-requested` 紧跟某条 `send-failed … aborted`（定案：不重发） |
@@ -148,6 +150,17 @@
   新会话首绑时，每绑定一条；字段 conversationKey/sessionId/named，
   称呼文本永不入日志；称呼存 profile config 的 contacts 字段，
   热更与 allowlist 同链路）
+- 主动关怀（M9）：`companion.started` → `companion.armed {key, delayMs,
+  night}`（每 key 一条，重排也记）→ 唤醒链 `companion.wake`（带
+  `motive`/`phase`/`warmth`）→ `companion.delivered`（带 `chars`，正文永不
+  入日志）；旁支 `companion.wake-skipped`（`reason`：
+  `no-target`/`deep-quiet`/`cooled-down`/`daily-cap`/`quiet-after-user`——
+  均设计内拒绝，非故障）、`companion.silent`（AI 回了 SKIP，也花日配额）、
+  `companion.ask-failed`、`companion.deliver-failed`；用户回复闭环
+  `companion.warmth-restored`（pending 等待中的回话拉回 warmth）；配置
+  `companion.config-updated`；停止 `companion.stopped`。状态持久层
+  `~/.dsh-imessage/companion.json`（per-key 节奏计数，独立于 state.json；
+  删了 = 全部重置无副作用）
 - 空批不打点（否则 2 秒一条心跳刷爆日志）；新增事件请遵守此原则
 
 ## 真机 e2e 纪律

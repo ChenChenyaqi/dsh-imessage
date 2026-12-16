@@ -29,6 +29,8 @@ export interface Paths {
   root: string;
   /** 通道状态（cursor / seenIds / sessions）。 */
   stateFile: string;
+  /** M9 companion 状态（per-key mood / counters / nextWake）。 */
+  companionStateFile: string;
   /** 结构化 JSONL 日志目录（文件按天滚动，见 log/jsonl）。 */
   logDir: string;
   /** 每个手机号一个会话工作区的父目录。 */
@@ -47,6 +49,7 @@ export function resolvePaths(env: PathEnv = process.env): Paths {
   return {
     root,
     stateFile: join(root, 'state.json'),
+    companionStateFile: join(root, 'companion.json'),
     logDir: join(root, 'logs'),
     conversationsDir: join(root, 'conversations'),
   };

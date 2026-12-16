@@ -11,6 +11,7 @@ import { useState, useSyncExternalStore } from 'react';
 
 import { addEntryPending, allowlistDraftView, formatAllowlist } from './allowlist/logic';
 import { contactsDraftView } from './contacts/logic';
+import { companionDraftView, companionSavePayload } from './companion/logic';
 import {
   chunkedDraftView,
   DEFAULT_DELAY_FACTOR,
@@ -50,6 +51,10 @@ export interface UseSaveFields {
     readonly names: Readonly<Record<string, string>>;
     readonly dirty: boolean;
   };
+  readonly companion: {
+    readonly draft: boolean;
+    readonly dirty: boolean;
+  };
   readonly presetOptions: readonly PresetOption[];
 }
 
@@ -57,6 +62,7 @@ export interface UseSaveFields {
 export function deriveSaveFields(overrides: DraftOverrides, saved: SavedBaseline): UseSaveFields {
   const allowlist = allowlistDraftView(overrides.allowlist, saved.allowlist);
   const chunked = chunkedDraftView(overrides, saved);
+  const companion = companionDraftView(overrides.companionEnabled, saved.companionEnabled ?? false);
   return {
     locale: localeDraftView(overrides.locale, saved.locale),
     allowlist: {
@@ -77,6 +83,7 @@ export function deriveSaveFields(overrides: DraftOverrides, saved: SavedBaseline
       saved.contacts ?? {},
       overrides.allowlist ?? saved.allowlist,
     ),
+    companion: { draft: companion.enabled, dirty: companion.dirty },
     presetOptions: overrides.presetOptions ?? [],
   };
 }
@@ -88,7 +95,8 @@ export function canSaveOf(fields: UseSaveFields): boolean {
     fields.allowlist.dirty ||
     fields.chunked.dirty ||
     fields.preset.dirty ||
-    fields.contacts.dirty;
+    fields.contacts.dirty ||
+    fields.companion.dirty;
   const guarded =
     fields.allowlist.hasInvalid ||
     fields.allowlist.addPending ||
@@ -139,6 +147,18 @@ export function buildSaveOps(fields: UseSaveFields, saved: SavedBaseline): reado
   }
   // M7 称呼表（整字段覆盖；与 allowlist 同纪律，clean 时也写回基准）
   ops.push({ op: 'set', path: ['contacts'], value: contacts });
+  // M9 companion（整块覆盖：基准展开 + 开关；手编高级字段不丢）——
+  // 载荷拼装单点在 companion/logic（companionSavePayload）
+  ops.push({
+    op: 'set',
+    path: ['companion'],
+    // draft 已是 override ?? saved 合并值，作 override 传入与 undefined 语义等价
+    value: companionSavePayload(
+      fields.companion.draft,
+      saved.companionRaw,
+      saved.companionEnabled ?? false,
+    ),
+  });
   return ops;
 }
 

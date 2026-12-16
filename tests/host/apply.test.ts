@@ -281,6 +281,24 @@ describe('apply · volatile config', () => {
     for (const dispose of disposers) void dispose();
   });
 
+  it('volatile-update with a companion block on a probe-failed channel does not throw (TDZ guard)', async () => {
+    // #2 回归：volatile-update 恒带 companion 块（宿主 schema default 活引用），
+    // probe-failed 通道上 controller 未装配——热更不得抛 ReferenceError
+    const { ctx, disposers, emit } = makeCtx();
+    const companion = { get: () => ({ enabled: true }) };
+    apply(
+      ctx as never,
+      { locale: 'zh', allowlist: [], companion: companion as never },
+      {
+        probe: failingProbe,
+      },
+    );
+
+    expect(() => emit('loader/volatile-update', [['companion']])).not.toThrow();
+
+    for (const dispose of disposers) void dispose();
+  });
+
   it('applies a volatile update when the host emits loader/volatile-update', async () => {
     const { ctx, disposers, callStatus, emit } = makeCtx();
     let allowlist = ['+8613800000000'];
@@ -298,13 +316,14 @@ describe('apply · volatile config', () => {
 });
 
 describe('apply · wiring', () => {
-  it('registers the status and contacts routes with an effect disposer', () => {
+  it('registers the status and companion routes with effect disposers', () => {
     const { ctx, disposers, routes } = makeCtx();
 
     apply(ctx as never, { locale: 'zh', allowlist: ['+8613800000000'] }, { probe: failingProbe });
 
-    expect(routes).toEqual(['/api/dsh-imessage/status']);
-    expect(disposers).toHaveLength(2); // channel.stop + rpc unregister
+    expect(routes).toEqual(['/api/dsh-imessage/status', '/api/dsh-imessage/companion/trigger']);
+    // channel.stop + status rpc unregister + companion rpc unregister
+    expect(disposers).toHaveLength(3);
   });
 
   it('skips the route when the connection service has no fetch registry', () => {

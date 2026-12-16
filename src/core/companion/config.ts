@@ -119,3 +119,10 @@ export function normalizeCompanionConfig(input: unknown): CompanionConfig {
   }
   return Object.freeze(config);
 }
+
+/** 配置间真差异键列表（updateConfig 的 changed 字段与防重掷判定共用；
+ * 全字段标量，键序稳定）。 */
+export function companionConfigDiff(before: CompanionConfig, after: CompanionConfig): string[] {
+  const keys = Object.keys(COMPANION_DEFAULTS) as (keyof CompanionConfig)[];
+  return keys.filter((key) => before[key] !== after[key]);
+}

@@ -24,6 +24,7 @@ describe('createConversationState', () => {
       lastWakeAt: null,
       lastDeliveredAt: null,
       pendingSince: null,
+      nextWakeAt: null,
     });
   });
 });
@@ -47,11 +48,11 @@ describe('normalizeCompanionState', () => {
           lastWakeAt: 2000,
           lastDeliveredAt: 3000,
           pendingSince: 3000,
+          nextWakeAt: 5000,
         },
         garbage: 'not-an-object',
         alsoBad: [1, 2],
       },
-      nextWakeAt: 12345,
     };
     const state = normalizeCompanionState(raw);
     expect(Object.keys(state.conversations)).toEqual(['+8613800000000']);
@@ -59,7 +60,7 @@ describe('normalizeCompanionState', () => {
     expect(entry.mood.consecutiveIgnored).toBe(2);
     expect(entry.counters.day).toBe(1);
     expect(entry.lastUserAt).toBe(1000);
-    expect(state.nextWakeAt).toBe(12345);
+    expect(entry.nextWakeAt).toBe(5000);
   });
 
   it('sanitises each field individually (a bad field does not kill the entry)', () => {
@@ -102,10 +103,12 @@ describe('normalizeCompanionState', () => {
     expect(Object.keys(state.conversations)).toHaveLength(MAX_TRACKED_CONVERSATIONS);
   });
 
-  it('rejects a non-numeric nextWakeAt', () => {
-    expect(normalizeCompanionState({ nextWakeAt: 'soon' }).nextWakeAt).toBeNull();
-    expect(normalizeCompanionState({ nextWakeAt: 99 }).nextWakeAt).toBe(99);
-    expect(createCompanionState().nextWakeAt).toBeNull();
+  it('rejects a non-numeric nextWakeAt per entry', () => {
+    const state = normalizeCompanionState({
+      conversations: { k: { nextWakeAt: 'soon' } },
+    });
+    expect(state.conversations['k']!.nextWakeAt).toBeNull();
+    expect(createConversationState().nextWakeAt).toBeNull();
   });
 });
 

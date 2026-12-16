@@ -16,7 +16,7 @@ import { resolvePaths } from '@/core/paths';
 import { PLUGIN_ID } from '@/core/version';
 import { startImessageChannel } from '@/host/channel';
 import type { ChannelEnv } from '@/host/channel';
-import { registerStatusRpc } from '@/host/rpc';
+import { registerStatusRpc, registerCompanionRpc } from '@/host/rpc';
 import type { FetchRegistry } from '@/host/rpc';
 import type { DshPortServices, HostCompactionService } from '@/host/dsh-port';
 import type {
@@ -57,6 +57,8 @@ export interface Config {
   readonly agentPreset?: string | { get(): string };
   /** M7 称呼表（归一化号码 → 称呼；volatile 活引用，readVolatile 取值）。 */
   readonly contacts?: Record<string, string> | { get(): Record<string, string> };
+  /** M9 companion 配置块（宽松形状；volatile 活引用）。 */
+  readonly companion?: Record<string, unknown> | { get(): Record<string, unknown> };
 }
 
 // volatile（DSH settings 事实）：设置页只渲染 volatile 字段；改动经
@@ -73,6 +75,29 @@ export const Config = z.object({
   // M7 称呼表：归一化号码 → 称呼（设置页整字段覆盖写；UI 不渲染此字段，
   // 卡片自绘编辑区；volatile 走 loader 热更链路）
   contacts: z.dict(z.string()).default({}).volatile(),
+  // M9 companion 配置块：子字段校验+默认（core normalize 兜底）；设置页
+  // 卡片自绘（同 contacts 纪律，不靠 schema 生成表单）；volatile 热更同链路
+  companion: z
+    .object({
+      enabled: z.boolean().default(false),
+      nightStart: z.string().default('22:30'),
+      nightEnd: z.string().default('08:00'),
+      deepQuiet: z.boolean().default(false),
+      deepQuietStart: z.string().default('02:30'),
+      deepQuietEnd: z.string().default('07:00'),
+      dayIntervalMinMs: z.number().step(1).min(60_000).default(2_700_000),
+      dayIntervalMaxMs: z.number().step(1).min(60_000).default(9_000_000),
+      nightIntervalMinMs: z.number().step(1).min(60_000).default(10_800_000),
+      nightIntervalMaxMs: z.number().step(1).min(60_000).default(25_200_000),
+      dayCap: z.number().step(1).min(0).max(24).default(5),
+      nightCap: z.number().step(1).min(0).max(24).default(2),
+      quietAfterUserMinMs: z.number().step(1).min(0).default(2_400_000),
+      quietAfterUserMaxMs: z.number().step(1).min(0).default(5_400_000),
+      decay: z.boolean().default(true),
+      allowImages: z.boolean().default(true),
+    })
+    .default({})
+    .volatile(),
   intervalMs: z.number().step(1).min(1).default(2000),
   maxBackoffMs: z.number().step(1).min(1).default(60000),
 });
@@ -189,6 +214,7 @@ export function apply(ctx: Context, config: Config, overrides: Partial<ChannelEn
       delayFactor: readVolatile(config.delayFactor) ?? 1,
       agentPreset: readVolatile(config.agentPreset) ?? '',
       contacts: readVolatile(config.contacts) ?? {},
+      companion: readVolatile(config.companion) ?? undefined,
       intervalMs: config.intervalMs,
       maxBackoffMs: config.maxBackoffMs,
     },
@@ -211,6 +237,7 @@ export function apply(ctx: Context, config: Config, overrides: Partial<ChannelEn
           delayFactor: readVolatile(config.delayFactor) ?? 1,
           agentPreset: readVolatile(config.agentPreset) ?? '',
           contacts: readVolatile(config.contacts) ?? {},
+          companion: readVolatile(config.companion) ?? undefined,
         });
       } catch (err) {
         console.error('[dsh-imessage] volatile update failed:', err);
@@ -236,6 +263,11 @@ export function apply(ctx: Context, config: Config, overrides: Partial<ChannelEn
         allowlist: () => channel.currentAllowlist(),
       });
       child.effect(() => () => disposeRpc());
+      // M9：「立即唤醒」控制面（分叉⑦；设置页卡片按钮调用）
+      const disposeCompanionRpc = registerCompanionRpc(fetchRegistry, {
+        trigger: (key) => channel.triggerCompanion(key),
+      });
+      child.effect(() => () => disposeCompanionRpc());
     });
   }
 }

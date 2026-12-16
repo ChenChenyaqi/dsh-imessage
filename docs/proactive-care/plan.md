@@ -214,13 +214,16 @@ timer/mood/counters/安静钟）——B 的冷落不该影响 A 的节奏；绑�
 ### 日志事件（新；正文/称呼/贴纸路径永不入日志）
 
 - 生命周期：`companion.started {enabled}` / `companion.stopped` /
-  `companion.config-updated {changed}`
+  `companion.config-updated {changed}`（changed = 与旧值真差异键列表，
+  防重掷：无变化且开关未翻转不触发重排）
 - 调度：`companion.armed {key, delayMs, night}` / `companion.wake-skipped
-  {key, reason, forced}`（busy / deep-quiet / daily-cap / quiet-after-user /
-  cooled-down / no-session）/ `companion.warmth-restored {key, warmth}`
+  {key, reason, forced}`（busy / disabled / aborted / deep-quiet / daily-cap /
+  quiet-after-user / cooled-down / no-target）/ `companion.warmth-restored
+  {key, warmth}`（disabled 时全链零读写——分叉③a 定案）
 - 唤醒链路：`companion.wake {key, motive, phase, warmth, forced}` →
-  `ask-start/done` 复用 `pipeline.*`（带 `origin:'companion'` 字段区分）→
   `companion.silent {motive}`（SKIP）或 `companion.delivered {motive, chars}`；
+  ask/deliver 失败分别为 `companion.ask-failed` / `companion.deliver-failed`
+  （stop 掐断的轮次打 `wake-skipped {reason:'aborted'}` 不算故障）；
   附件交付走既有 `outbound.*` / `file-sent`
 - relay：`relay.started` / `relay.background-turn {sessionId}` /
   `relay.silent {sessionId}` / `relay.delivered {key, chars}` /
@@ -234,10 +237,29 @@ timer/mood/counters/安静钟）——B 的冷落不该影响 A 的节奏；绑�
   单测 80 个（数学断言旁写算式；硬上限/forced 中性/decay 已验）。
   check 绿；分支覆盖 96.87%（基线 93%）；5 个数学不可达防御分支登记
   KNOWN_SKIP。
-- **Step B companion 上线**：controller（timer/noteUserMessage/持久化）+
-  channel 装配（busy 检查、热更、stop 排空）+ Config schema companion 块 +
-  设置页卡片（开关/夜间窗口/上限/间隔/立即唤醒）+ `/status` 第四行 +
-  日志事件。
+- **Step B companion 上线 ✅（2026-12-14，TDD）**：
+  - `core/companion/controller.ts`（timer arm/wake/disarm、noteUserMessage
+    跳过命令、forced 中性含必过抽样、SKIP 花日配额、单飞 waking、busy
+    检查在 decision 后、no-target 静默重排不打轮询）
+  - `core/stores/companion-store.ts`（`~/.dsh-imessage/companion.json`
+    原子写 + 损坏留档重置）+ `core/paths.ts` companionStateFile
+  - `core/router/pipeline.ts` 三个可选钩子：onUserMessage（认领即调，
+    命令标记）、onBusyChange（0→1/1→0 边沿通知）、companionLine
+    （/status 第四行，未注入/关闭不追加——M8 三行回执形态不变）
+  - `host/channel.ts` 装配：ask 闭包（route → collector.open → port.ask
+    流收口）、deliver 闭包（sendHumanized + collector take + outbound
+    附件交付同 pipeline 段）、onSessionCreated 挂 attach、stop 先于
+    abort 收口、热更 patch.companion 透传、started 日志带
+    companionEnabled；ChannelEnv.setTimer 注入面
+  - `host/index.ts` Config schema companion 块（子字段校验 + default +
+    volatile）+ RPC `/api/dsh-imessage/companion/trigger`（分叉⑦）
+  - 设置页 companion 卡片（开关 + 立即唤醒按钮 fetch 走宿主
+    connection 层；`core/endpoints.ts` 端点单一事实源——host/client
+    共用、零 node 依赖避免污染浏览器 bundle）；保存全量覆盖整块
+    （手编高级字段不丢）
+  - i18n zh/en 词条 + `duration.minutes/hours` 相对时长格式化
+  - check 绿（75 文件 / 967 测试）；分支覆盖 95.94%（基线 93%）；
+    KNOWN_SKIP 增 3 条（默认 node setTimeout / 防御可选链）
 - **Step C relay 上线**：`host/relay.ts` 装配 + SKIP 静默 + 附件 take +
   失败只记日志。
 - **Step D 贴纸（可裁剪）+ 文档**：贴纸目录 + guidance + M7 管道注册；

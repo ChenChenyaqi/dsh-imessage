@@ -7,7 +7,9 @@
 // 安全面：DSH 在 handler 前已做浏览器鉴权与 Host/Origin 信任；
 // 本层再加 loopback 校验作纵深（status 低敏，本地排查够用）。
 
+import { STATUS_ENDPOINT, COMPANION_TRIGGER_ENDPOINT } from '@/core/endpoints';
 import { loadState } from '@/core/stores/state-store';
+import type { TriggerResult } from '@/core/companion/controller';
 import type { ChannelStatus } from '@/host/channel';
 
 // ---------------------------------------------------------------------------
@@ -108,8 +110,6 @@ function isLoopbackAuthority(authority: string): boolean {
 // 注册
 // ---------------------------------------------------------------------------
 
-export const STATUS_ENDPOINT = '/api/dsh-imessage/status';
-
 /** 挂载 status 路由；返回卸载函数。 */
 export function registerStatusRpc(registry: FetchRegistry, deps: StatusRpcDeps): () => void {
   return registry.register({
@@ -150,6 +150,75 @@ export function registerStatusRpc(registry: FetchRegistry, deps: StatusRpcDeps):
       // 只读快照：无参数无副作用，method 名不做分支
       const value = buildPayload(deps);
       return Response.json({ type: 'server-response', rpcId, result: { ok: true, value } });
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// M9 companion trigger（设置页「立即唤醒」按钮 → controller.triggerNow）
+// ---------------------------------------------------------------------------
+
+export interface CompanionRpcDeps {
+  /** 强制唤醒（分叉⑦：forced 中性——不计数/不 pending/不改 warmth）。 */
+  readonly trigger: (conversationKey: string) => Promise<TriggerResult>;
+}
+
+/** 挂载 companion trigger 路由；返回卸载函数。 */
+export function registerCompanionRpc(registry: FetchRegistry, deps: CompanionRpcDeps): () => void {
+  return registry.register({
+    path: COMPANION_TRIGGER_ENDPOINT,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      if (!isLoopbackAuthority(request.headers.get('host') ?? '')) {
+        return new Response('forbidden', { status: 403 });
+      }
+      if (request.method !== 'POST') {
+        return new Response('method not allowed', { status: 405 });
+      }
+      const contentType = request.headers
+        .get('content-type')
+        ?.split(';', 1)?.[0]
+        ?.trim()
+        .toLowerCase();
+      if (contentType !== 'application/json') {
+        return new Response('content type must be application/json', { status: 415 });
+      }
+      let message: unknown;
+      try {
+        message = await request.json();
+      } catch {
+        return new Response('body is not JSON', { status: 400 });
+      }
+      const envelope =
+        message !== null && typeof message === 'object'
+          ? (message as { rpcId?: unknown; payload?: unknown })
+          : null;
+      const rpcId = typeof envelope?.rpcId === 'string' ? envelope.rpcId : null;
+      if (rpcId === null) {
+        return new Response('body must be a client-request envelope', { status: 400 });
+      }
+      const payload =
+        typeof envelope?.payload === 'object' && envelope?.payload !== null
+          ? (envelope.payload as { conversationKey?: unknown })
+          : {};
+      if (typeof payload.conversationKey !== 'string' || payload.conversationKey === '') {
+        return Response.json({
+          type: 'server-response',
+          rpcId,
+          result: { ok: false, error: 'payload.conversationKey is required' },
+        });
+      }
+      try {
+        const value = await deps.trigger(payload.conversationKey);
+        return Response.json({ type: 'server-response', rpcId, result: { ok: true, value } });
+      } catch (err) {
+        return Response.json({
+          type: 'server-response',
+          rpcId,
+          result: { ok: false, error: err instanceof Error ? err.message : String(err) },
+        });
+      }
     },
   });
 }

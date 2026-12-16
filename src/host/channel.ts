@@ -18,7 +18,7 @@ import { makeT } from '@/core/i18n';
 import type { ReplyStyle } from '@/core/imessage/humanize';
 import { DEFAULT_CONFIG, DEFAULT_PRESET_ID } from '@/core/types/config';
 import type { ImessageSender } from '@/core/imessage/sender';
-import { makeSender } from '@/core/imessage/sender';
+import { makeSender, SendError } from '@/core/imessage/sender';
 import { defaultChatDbPath, nodeProbeDeps, probeEnvironment } from '@/core/imessage/env';
 import type { ProbeDeps } from '@/core/imessage/env';
 import { fetchBatch, openChatDb, readMaxRowId } from '@/core/imessage/chatdb';
@@ -32,6 +32,10 @@ import type { Paths } from '@/core/paths';
 import { runPipeline } from '@/core/router/pipeline';
 import { makeArtifactCollector } from '@/core/router/artifacts';
 import { makeSessionRouter } from '@/core/router/session-router';
+import { sendHumanized } from '@/core/imessage/humanize';
+import { sweepStaleOutbound, stageOutboundFile } from '@/core/imessage/outbound';
+import { createCompanionController } from '@/core/companion/controller';
+import { loadCompanionState, saveCompanionState } from '@/core/stores/companion-store';
 import type { OutboundDeps } from '@/core/imessage/outbound';
 import { installDeliverTool } from '@/host/deliver-tool';
 import { loadState, saveState } from '@/core/stores/state-store';
@@ -63,6 +67,8 @@ export interface ChannelConfig {
   readonly agentPreset?: string;
   /** M7 称呼表（键 = 归一化号码；缺省空 = 全部未设置）。 */
   readonly contacts?: Readonly<Record<string, string>>;
+  /** M9 companion 配置（宽松输入；缺省 = 归一化后全默认，enabled=false）。 */
+  readonly companion?: unknown;
 }
 
 /** 装配环境：宿主面必填，macOS IO 可注入（默认 node 实现）。 */
@@ -94,6 +100,8 @@ export interface ChannelEnv {
   readonly logSink?: LogSink;
   /** 轮询/打字 sleep（默认真 sleep；测试注入 no-op）。 */
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** M9 companion 排程原语（默认 node setTimeout unref；测试注入 fake）。 */
+  readonly setTimer?: (ms: number, fn: () => void) => () => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +167,8 @@ export interface HotConfigPatch {
   readonly agentPreset?: string;
   /** M7 称呼表（键 = 归一化号码；整字段覆盖写）。 */
   readonly contacts?: Readonly<Record<string, string>>;
+  /** M9 companion 配置块（宽松形状；热更透传给 controller.updateConfig）。 */
+  readonly companion?: unknown;
 }
 
 export interface ChannelHandle {
@@ -170,6 +180,10 @@ export interface ChannelHandle {
   currentAllowlist(): readonly string[];
   /** 当前生效回复风格（RPC 活读；probe-failed 通道也可答）。 */
   currentStyle(): ReplyStyle;
+  /** M9：「立即唤醒」一次（设置页按钮 → controller.triggerNow；分叉⑦）。 */
+  triggerCompanion(
+    conversationKey: string,
+  ): Promise<import('@/core/companion/controller').TriggerResult>;
   /** 停止：abort → 等收尾 → 关库。幂等。 */
   stop(): Promise<void>;
 }
@@ -181,6 +195,10 @@ export interface ChannelHandle {
 export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): ChannelHandle {
   // 生效配置的活容器：updateConfig 改它 + deps 字段（运行中的循环
   // 用时读 deps，立即生效）；probe-failed 也能答"当前配置"
+  // M9 companion 引用提升：probe-failed/start-failed 分支在装配区之前 return，
+  // 那两条通道上 controller 永不初始化——applyHotConfig 判空跳过（TDZ 防线）
+  let companionController: ReturnType<typeof createCompanionController> | undefined = undefined;
+
   const live: {
     locale: Locale;
     allowlist: readonly string[];
@@ -297,6 +315,14 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
       live.contacts = patch.contacts;
       if (peerActive.current && !sameContacts) republishPeers();
     }
+    // M9 companion 热更：配置块透传（controller 自己判 enabled 转换与重排）；
+    // 失败通道上未装配 → 跳过（留 changed 标记不撒谎：未生效就不记）
+    if (patch.companion !== undefined) {
+      if (companionController !== undefined) {
+        changed.push('companion');
+        companionController.updateConfig(patch.companion);
+      }
+    }
     // 运行中的 pipeline 用时读 deps：直接改字段即热生效
     if (mutableDeps.current !== undefined) {
       const t = makeT(live.locale);
@@ -329,6 +355,8 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
       updateConfig: (patch) => applyHotConfig(patch),
       currentAllowlist: () => live.allowlist,
       currentStyle: () => live.style,
+      // controller 在组装区才创建：失败通道上「立即唤醒」= 不可用（不引用 TDZ 变量）
+      triggerCompanion: async () => ({ delivered: false, reason: 'channel-unavailable' }),
       stop: async () => undefined,
     };
   }
@@ -353,6 +381,7 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
       updateConfig: (patch) => applyHotConfig(patch),
       currentAllowlist: () => live.allowlist,
       currentStyle: () => live.style,
+      triggerCompanion: async () => ({ delivered: false, reason: 'channel-unavailable' }),
       stop: async () => undefined,
     };
   }
@@ -365,7 +394,7 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
   };
   const t = makeT(live.locale);
   const stateFile = paths.stateFile;
-  const controller = new AbortController();
+  const channelAbort = new AbortController();
 
   // 外发交付（M6.2）：collector 在工具执行（ask 流内）与 pipeline 交付段
   //（reply-sent 后）之间接力；暂存/清扫走 nodeOutboundDeps 真 fs
@@ -393,8 +422,105 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
     // 完成（peerActive）后 router 才可能建会话，这里无需再挡。
     onSessionCreated: (conversationKey, sessionId) => {
       publishPeerNote(conversationKey, sessionId);
+      // M9：新绑定进入 companion 调度（enabled 时 arm）
+      controller.attach(conversationKey);
     },
   });
+
+  // -- M9 companion（分叉①C：自研节奏；装配见 plan.md「架构落点」） ----
+  // busy 表：pipeline 的 onBusyChange 维护（0→1 入队 / 1→0 清空），
+  // controller 唤醒前查询（分叉②α：在途则让路重排）
+  const busyKeys = new Set<string>();
+  // ask 闭包：route（懒验证三态含归档换绑）→ collector 开轮 → port.ask
+  // 流收口。SKIP 判别在 controller（core 单一事实源）。
+  const companionAsk = async (
+    key: string,
+    prompt: string,
+    signal: AbortSignal,
+  ): Promise<string> => {
+    const routed = await router.route(key);
+    collector.open(routed.sessionId);
+    const chunks: string[] = [];
+    for await (const chunk of port.ask({ sessionId: routed.sessionId, prompt, signal })) {
+      chunks.push(chunk);
+    }
+    return chunks.join('');
+  };
+  // deliver 闭包：拟人分段（replyStyle 热更同源）+ 附件交付（M6.2
+  // at-most-once 同款语义；与 pipeline 交付段同构，Step C relay 复用时再抽公共）
+  const companionDeliver = async (
+    key: string,
+    // wake 开始时的绑定快照：仅作签名记录，交付以当前绑定为准（rebind 轮次
+    // 的附件跟新会话走——与 pipeline 用 routed.sessionId 收口同构）
+    _sessionId: string,
+    text: string,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    await sendHumanized(sender, key, text, {
+      signal,
+      // env.sleep 可选：不注入时用 humanize 内置默认（同 pipeline 注入纪律）
+      ...(env.sleep === undefined ? {} : { deps: { sleep: env.sleep } }),
+      style: live.style,
+    });
+    // take 用交付时刻的当前绑定：wake 期间绑定可能被 /new 重绑（归档旧会话
+    // 开新会话），附件跟当前会话走（与 pipeline 同构；快照 sessionId 仅作记录）
+    const routed = await router.route(key);
+    const artifacts = collector.take(routed.sessionId);
+    if (artifacts.length > 0) {
+      const swept = await sweepStaleOutbound(outbound, { now: Date.now });
+      if (swept.deleted > 0) log.info('outbound.swept', { deleted: swept.deleted });
+    }
+    for (const artifact of artifacts) {
+      let staged: Awaited<ReturnType<typeof stageOutboundFile>>;
+      try {
+        staged = await stageOutboundFile(artifact.bytes, artifact.fileName, outbound, {
+          now: Date.now,
+        });
+      } catch (err) {
+        log.warn('outbound.stage-failed', {
+          key,
+          name: artifact.fileName,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+      log.info('outbound.staged', { key, name: artifact.fileName, bytes: artifact.bytes.length });
+      try {
+        await sender.sendFile(key, staged.path);
+      } catch (err) {
+        log.warn('file-send-failed', {
+          key,
+          name: artifact.fileName,
+          code: err instanceof SendError ? err.kind : 'unknown',
+        });
+        try {
+          await sender.sendSystem(
+            key,
+            makeT(live.locale)('file.sendFailed', { name: artifact.fileName }),
+          );
+        } catch {
+          // at-most-once：通知自身失败不翻案（M6.2 定案同款）
+        }
+      }
+    }
+  };
+  const controller = createCompanionController({
+    config: config.companion,
+    loadState: () => loadCompanionState(paths.companionStateFile),
+    saveState: (state) => saveCompanionState(paths.companionStateFile, state),
+    targets: () =>
+      Object.entries(loadState(stateFile).sessions).map(([conversationKey, binding]) => ({
+        conversationKey,
+        sessionId: binding.sessionId,
+      })),
+    ask: companionAsk,
+    deliver: companionDeliver,
+    busy: (key) => busyKeys.has(key),
+    log,
+    ...(env.setTimer === undefined ? {} : { setTimer: env.setTimer }),
+  });
+  // 提升给 applyHotConfig（失败通道上恒 undefined）
+  companionController = controller;
 
   const deps = {
     fetchRows: (cursor: number, limit: number) => fetchBatch(db, cursor, limit),
@@ -418,6 +544,29 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
     media,
     collector,
     outbound,
+    // M9 companion：认领通知（命令标记）/ busy 信号 / /status 第四行
+    onUserMessage: (key: string, options: { command: boolean }) =>
+      controller.noteUserMessage(key, options),
+    onBusyChange: (key: string, busy: boolean) => {
+      if (busy) busyKeys.add(key);
+      else busyKeys.delete(key);
+    },
+    companionLine: (key: string) => {
+      const line = controller.statusLine(key);
+      const t = makeT(live.locale);
+      // 关闭时整行不追加（克制：诊断回执不为不存在的功能占行）
+      if (!line.enabled) return undefined;
+      if (line.nextWakeAt === null) {
+        return t('companion.line', { state: t('companion.on') });
+      }
+      // 相对时长粗粒度概览：<60min 分钟档，≥60min 小时档（1 起步）
+      const ms = Math.max(0, line.nextWakeAt - Date.now());
+      const duration =
+        ms < 60 * 60_000
+          ? t('duration.minutes', { n: Math.max(1, Math.round(ms / 60_000)) })
+          : t('duration.hours', { n: Math.max(1, Math.round(ms / 3_600_000)) });
+      return t('companion.line', { state: t('companion.on-next', { duration }) });
+    },
     loadState: () => loadState(stateFile),
     saveState: (state: Parameters<typeof saveState>[1]) => saveState(stateFile, state),
     log,
@@ -436,11 +585,13 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
   peerActive.current = true;
   republishPeers();
   const run = runPipeline(deps, {
-    signal: controller.signal,
+    signal: channelAbort.signal,
     intervalMs: config.intervalMs,
     maxBackoffMs: config.maxBackoffMs,
     sleep: env.sleep,
   });
+  // M9：companion 与轮询同生命周期（组装完成才启动；stop 时先于 abort 收口）
+  controller.start();
 
   // 启动成功：一行交代生效配置 + 起始水位（排查"配置到底生效没"）
   log.info('channel.started', {
@@ -453,6 +604,7 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
     delayFactor: live.style.delayFactor,
     intervalMs: config.intervalMs ?? null,
     maxBackoffMs: config.maxBackoffMs ?? null,
+    companionEnabled: controller.isEnabled(),
     cursor: loadState(stateFile).cursor ?? readMaxRowId(db) ?? 0,
   });
 
@@ -471,7 +623,7 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
     (error: unknown) => {
       const detail = error instanceof Error ? error.message : String(error);
       // 我们主动 stop 触发的顶层抛出（abort 原因）是正常收尾，不是 fatal
-      const reason = controller.signal.aborted ? 'aborted' : 'fatal';
+      const reason = channelAbort.signal.aborted ? 'aborted' : 'fatal';
       status = { phase: 'stopped', reason };
       if (reason === 'fatal') log.error('channel.fatal', { error: detail });
       log.info('channel.stopped', { reason });
@@ -487,9 +639,10 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
     stopped = true;
     // 卸载/禁用/宿主关闭都走这里：先留痕再中止
     log.info('channel.stop-requested');
+    controller.stop();
     uninstallDeliverTool();
     uninstallPeerContext();
-    controller.abort();
+    channelAbort.abort();
     try {
       await settled;
     } catch {
@@ -503,6 +656,7 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
     updateConfig: (patch) => applyHotConfig(patch),
     currentAllowlist: () => live.allowlist,
     currentStyle: () => live.style,
+    triggerCompanion: (key: string) => controller.triggerNow(key),
     stop,
   };
 }
