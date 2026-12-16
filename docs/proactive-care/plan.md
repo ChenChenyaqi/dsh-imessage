@@ -295,7 +295,7 @@ timer/mood/counters/安静钟）——B 的冷落不该影响 A 的节奏；绑�
   - 文档：README「主动关怀」段 + 路线图 M9 ✅ + 推荐设置表、
     PLAN/docs README 索引同步、AGENTS 事件清单与排查表
   - check 绿（78 文件 / 1018 测试）；分支覆盖 95.90%
-  - **余：真机验收（下方 11 条）**
+  - 真机验收 2026-12-16 通过（见下节验收记录）
 
 ## 探针清单（实施前/中，真机）
 
@@ -308,6 +308,26 @@ timer/mood/counters/安静钟）——B 的冷落不该影响 A 的节奏；绑�
   followup 排队实证（确认 busy 检查的必要边界）
 - P4 `/status` 第四行数据可达（nextWakeAt 持久化读回 + 相对时长格式化）
 - P5 贴纸（若做）：guidance 段在 system prompt 实证出现（M7 同款验收法）
+
+## 验收记录（2026-12-16，真机）
+
+核心链路全部实证、零故障日志；4 条参数边界未撞上（单测已覆盖，
+维护者接受不补测）：
+
+- ✅ #1 主动消息贴时段：4 次 wake（bored/share × work-afternoon/
+  evening/night）→ delivered
+- ✅ #2 衰减与恢复：未回夜后三连 `cooled-down` 拒绝；回复五连
+  `warmth-restored` 0.2→0.45→0.5→0.55→0.6
+- ✅ #7 提醒端到端（P1+P2）：`relay.background-turn →
+  relay.delivered`（宿主 schedule 投递真序列实证，分叉⑤α 口径成立）
+- ✅ #10 贴纸：`sticker.published count:16` + AI 行为自证
+  （`imessage_send_file` 发出冒泡1.gif，2.2MB）——P5 达成
+- ✅ #11 重启延续：三次重启 armed ~1.8h 一致（warmth 读回乘数生效）
+- ✅ 顺带 M6 收图：回发 gif `media-loaded`（含 chars:0 纯图消息）
+- ✅ 部署结论再证：跨天旧宿主进程无 relay.started，重启后出现
+- 留白（未撞上、单测已覆盖）：#3 deep-quiet 窗口、#4 daily-cap
+  耗尽、#5/6 `/status` 安静钟与第四行、#8 relay 轮次带附件
+- SKIP 静默（relay.silent）未触发：AI 没选择沉默，属运气链
 
 ## 验收标准（真机）
 
