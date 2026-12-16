@@ -151,8 +151,9 @@ test('settings card edits the allowlist and the system message language', async 
   });
 
   await test.step('chunked replies toggle persists the style fields', async () => {
-    // 默认关：只有开关，没有数字输入
-    const toggle = card.locator('input[type="checkbox"]');
+    // 默认关：只有开关，没有数字输入（M9 起卡片有两个 checkbox，
+    // 按可访问名锁定分段回复自己的开关）
+    const toggle = card.getByRole('checkbox', { name: 'Chunked replies' });
     await expect(toggle).not.toBeChecked();
     await expect(card.getByRole('spinbutton')).toHaveCount(0);
 

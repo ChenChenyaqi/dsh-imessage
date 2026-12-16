@@ -9,6 +9,7 @@ import { readAllowlist } from './allowlist/logic';
 import type { FormSnapshot } from './form';
 import { sanitizePeerNames } from './contacts/logic';
 import { readChunked, readDelayFactor, readMaxChunks } from './chunked/logic';
+import { readCompanionEnabled, readCompanionRaw } from './companion/logic';
 import { readLocale, type LocaleOption } from './locale/logic';
 import { readPreset } from './preset/logic';
 
@@ -37,6 +38,9 @@ export interface SavedBaseline {
   readonly agentPreset?: string;
   /** M7 称呼表（键 = 归一化号码；未设置 = undefined → {}）。 */
   readonly contacts?: Readonly<Record<string, string>>;
+  /** M9 companion：已保存原始块（保存面整块展开用）与开关基准。 */
+  readonly companionRaw?: Readonly<Record<string, unknown>>;
+  readonly companionEnabled?: boolean;
 }
 
 /** useCardForm 的返回面。 */
@@ -73,6 +77,8 @@ export function useCardForm(form: CardForm): UseCardForm {
       delayFactor: readDelayFactor(snapshot),
       agentPreset: readPreset(snapshot) || undefined,
       contacts: readContacts(snapshot),
+      companionRaw: readCompanionRaw(snapshot),
+      companionEnabled: readCompanionEnabled(snapshot),
     }),
     [snapshot],
   );

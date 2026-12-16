@@ -91,6 +91,15 @@ export interface PipelineDeps {
   readonly collector?: ArtifactCollector;
   /** 外发暂存 IO（stage/sweep；注入同 media 纪律）。 */
   readonly outbound?: OutboundDeps;
+  /** M9 companion：认领消息后通知（更新安静钟/warmth）；命令消息
+   *  command=true（0e8b2969：命令不重置安静钟）。认领即调（含 locked 命令）。 */
+  readonly onUserMessage?: (key: string, options: { command: boolean }) => void;
+  /** M9 companion：key 在途态变化通知（0→1 入队 / 1→0 清空；busy 检查用）。
+   *  内联回执不入队不触发。 */
+  readonly onBusyChange?: (key: string, busy: boolean) => void;
+  /** M9 companion：/status 第四行（发起者 key 的调度状态；缺省或返回
+   *  undefined = 不追加该行，老组装/测试三行回执不变）。 */
+  readonly companionLine?: (key: string) => string | undefined;
   readonly loadState: () => ChannelState;
   readonly saveState: (state: ChannelState) => void;
   readonly log?: Pick<Logger, 'info' | 'warn' | 'error'>;
@@ -297,12 +306,15 @@ export async function runPipeline(
         return renderHelp(deps.t);
       case 'status': {
         const info = await statusInfo();
-        return deps.t('command.status', {
+        const base = deps.t('command.status', {
           since,
           processed,
           model: info.model,
           preset: info.preset,
         });
+        // M9：companion 行是可选追加（未注入 = 三行回执，老组装不变）
+        const companion = deps.companionLine?.(key);
+        return companion === undefined ? base : `${base}\n${companion}`;
       }
       case 'stop': {
         const head = inflight.get(key)?.[0];
@@ -587,7 +599,11 @@ export async function runPipeline(
     } finally {
       // 出队：per-key 锁保证任务按入队序串行结束，收尾的一定是队首
       queue.shift();
-      if (queue.length === 0) inflight.delete(key);
+      if (queue.length === 0) {
+        inflight.delete(key);
+        // M9 companion：1→0 跳变通知（key 空闲，companion 可唤醒）
+        deps.onBusyChange?.(key, false);
+      }
     }
   };
 
@@ -602,11 +618,14 @@ export async function runPipeline(
     // 在途登记在入队时（而非任务启动时）：同一拍里的 /stop 也能命中尚未启动的队首
     const entry: InflightEntry = { controller: new AbortController(), phase: 'queued' };
     let queue = inflight.get(msg.conversationKey);
+    const wasIdle = queue === undefined || queue.length === 0;
     if (queue === undefined) {
       queue = [];
       inflight.set(msg.conversationKey, queue);
     }
     queue.push(entry);
+    // M9 companion：0→1 跳变才通知（同 key 排队仍是 busy）
+    if (wasIdle) deps.onBusyChange?.(msg.conversationKey, true);
     const task = withLock(msg.conversationKey, () => runTask(msg, locked, entry, queue, claimAt));
     pending.add(task);
     task.then(
@@ -722,6 +741,8 @@ export async function runPipeline(
           text: msg.text,
           hasAttachments: (msg.attachments?.length ?? 0) > 0 || msg.quotedImage !== undefined,
         });
+        // M9 companion：认领即通知（命令标记由 plan 定；命令不重置安静钟）
+        deps.onUserMessage?.(msg.conversationKey, { command: plan.kind !== 'not-command' });
         if (plan.kind === 'not-command') {
           enqueue(msg, undefined, claimAt);
           continue;

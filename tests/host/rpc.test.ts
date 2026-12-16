@@ -13,7 +13,8 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { registerStatusRpc } from '@/host/rpc';
+import { registerStatusRpc, registerCompanionRpc } from '@/host/rpc';
+import type { TriggerResult } from '@/core/companion/controller';
 import type { ChannelStatus } from '@/host/channel';
 
 // ---------------------------------------------------------------------------
@@ -363,5 +364,129 @@ describe('rpc · request guards', () => {
     // 通道热更白名单后，status 不需重挂载即反映新计数
     allowlist = ['+8613800000000', '+8613900000000'];
     expect(await count()).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M9 · companion trigger 端点
+// ---------------------------------------------------------------------------
+
+describe('rpc · companion trigger endpoint', () => {
+  const TRIGGER_HEADERS = { host: '127.0.0.1:8420', 'content-type': 'application/json' };
+
+  function makeTriggerDeps(triggerResult: TriggerResult = { delivered: true, reason: 'ok' }) {
+    const calls: string[] = [];
+    return {
+      calls,
+      deps: {
+        trigger: async (key: string) => {
+          calls.push(key);
+          return triggerResult;
+        },
+      },
+    };
+  }
+
+  it('registers a POST route under /api/dsh-imessage/companion/trigger and unregisters on dispose', () => {
+    const reg = makeRegistry();
+    const { deps } = makeTriggerDeps();
+
+    const dispose = registerCompanionRpc(reg.registry as never, deps);
+
+    expect(reg.path).toBe('/api/dsh-imessage/companion/trigger');
+    expect(reg.methods).toEqual(['POST']);
+
+    dispose();
+    expect(reg.disposeSpy.calls).toBe(1);
+  });
+
+  it('triggers with the payload conversationKey and answers with the trigger result', async () => {
+    const reg = makeRegistry();
+    const { deps, calls } = makeTriggerDeps();
+
+    registerCompanionRpc(reg.registry as never, deps);
+
+    const response = await reg.call('POST', TRIGGER_HEADERS, {
+      type: 'client-request',
+      rpcId: 'rpc-t1',
+      payload: { conversationKey: '+8613800000000' },
+    });
+    const body = (await response.json()) as {
+      type: string;
+      rpcId: string;
+      result: { ok: boolean; value: Record<string, unknown> };
+    };
+
+    expect(response.status).toBe(200);
+    expect(calls).toEqual(['+8613800000000']);
+    expect(body).toMatchObject({ type: 'server-response', rpcId: 'rpc-t1' });
+    expect(body.result.ok).toBe(true);
+    expect(body.result.value).toMatchObject({ delivered: true, reason: 'ok' });
+  });
+
+  it('rejects a missing or non-string conversationKey with ok:false', async () => {
+    const reg = makeRegistry();
+    const { deps, calls } = makeTriggerDeps();
+
+    registerCompanionRpc(reg.registry as never, deps);
+
+    for (const payload of [undefined, {}, { conversationKey: 123 }, { conversationKey: '' }]) {
+      const response = await reg.call('POST', TRIGGER_HEADERS, {
+        type: 'client-request',
+        rpcId: 'rpc-t1',
+        payload,
+      });
+      const body = (await response.json()) as { result: { ok: boolean; error: string } };
+      expect(body.result.ok).toBe(false);
+      expect(typeof body.result.error).toBe('string');
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('returns ok:false with the error message when the trigger throws', async () => {
+    const reg = makeRegistry();
+    const deps = {
+      trigger: async () => {
+        throw new Error('companion disabled');
+      },
+    };
+
+    registerCompanionRpc(reg.registry as never, deps);
+
+    const response = await reg.call('POST', TRIGGER_HEADERS, {
+      type: 'client-request',
+      rpcId: 'rpc-t1',
+      payload: { conversationKey: 'k' },
+    });
+    const body = (await response.json()) as { result: { ok: boolean; error: string } };
+
+    expect(response.status).toBe(200);
+    expect(body.result.ok).toBe(false);
+    expect(body.result.error).toBe('companion disabled');
+  });
+
+  it('guards the same envelope/content-type/loopback gates as the status endpoint', async () => {
+    const reg = makeRegistry();
+    const { deps } = makeTriggerDeps();
+    registerCompanionRpc(reg.registry as never, deps);
+
+    const body = { payload: { conversationKey: 'k' } };
+    // 非 loopback → 403
+    const forbidden = await reg.call(
+      'POST',
+      { host: 'evil.example', 'content-type': 'application/json' },
+      body,
+    );
+    expect(forbidden.status).toBe(403);
+    // content-type 非 JSON → 415
+    const wrongType = await reg.call(
+      'POST',
+      { ...TRIGGER_HEADERS, 'content-type': 'text/plain' },
+      body,
+    );
+    expect(wrongType.status).toBe(415);
+    // envelope 缺 rpcId → 400
+    const noRpcId = await reg.call('POST', TRIGGER_HEADERS, body);
+    expect(noRpcId.status).toBe(400);
   });
 });

@@ -19,6 +19,7 @@ This project does one channel, iMessage, and polishes only that: the most featur
 The idea borrows from [dsh-im](https://github.com/xmanrui/dsh-im): it supports a dozen channels including iMessage, but with few features and little sense of a living person. This project adds:
 
 - Replies go out semantically chunked with typing delays, like a person texting
+- She reaches out on her own: after some quiet she sends a message (sparse by day, restrained at night, and she quiets down if you keep ignoring her); a “remind me in five minutes” promise arrives on time; drop a few reaction gifs into `~/.dsh-imessage/stickers/` and she will use them when the mood hits
 - More than text: inbound photos (HEIC transcoded automatically) reach the conversation, quoted replies carry the quoted text and image, and files the AI declares as deliverables go out as attachments
 - The Dafeiyu persona ships as the preset `@chenchenyaqi/dsh-imessage-preset`: chat first, chores second. Stubborn-ish, snack-loving, professionally lazy, her mood is not constant; when real work shows up, she gets serious
 - One DSH session and workspace per phone number: she remembers every conversation, and none of them interfere
@@ -31,6 +32,8 @@ src/
 ├─ core/        ← pure TS kernel: zero framework deps, all real IO injected
 │  ├─ imessage/   permission probing · chat.db polling · typedstream decoding · message normalization · osascript sending · humanization
 │  ├─ router/     allowlist + idempotency gate · session routing · one-way pipeline
+│  ├─ companion/  outreach cadence: motives · mood decay · scheduling
+│  ├─ relay/      background-turn (schedule reminder) relay detection
 │  ├─ stores/     config and state (atomic writes, self-healing)
 │  ├─ types/      domain types: config / messages / policy
 │  └─ i18n/ log/  zh/en strings · JSONL pipeline logs
@@ -88,6 +91,7 @@ Then, in the iMessage card of the settings page:
 | Max chunks            | 8                    | overflow merges into the last chunk             |
 | Delay factor          | 1                    | recorded human pacing; higher is slower, 0 = chunk without delays |
 | Agent preset          | dafeiyu              | pick it once the preset package is installed    |
+| Proactive care        | as you like          | off = passive replies only; on = she reaches out after quiet stretches |
 
 Saves apply hot, no restart needed.
 
@@ -100,10 +104,17 @@ Send them in iMessage as-is. No admin role, no global settings are touched; comm
 | `/new`     | Start a fresh conversation. The old one is archived in DSH (recoverable on desktop, history kept) | Started a new conversation (the old one is archived)                                                      |
 | `/stop`    | Stop the current answer. Only interrupts an answer still being composed; one already sending finishes | Stopped / The reply is already sending / Nothing is running                                               |
 | `/compact` | Compact the current conversation's context (needs host support)                          | Compacted N earlier messages (~T tokens) / Nothing to compact yet / Busy right now / failed / not supported |
-| `/status`  | Channel, model and preset                                                                 | Three lines: channel (since, processed) / model / preset                                                  |
+| `/status`  | Channel, model and preset                                                                 | Channel (since, processed) / model / preset; with proactive care on, one more line: next outreach estimate |
 | `/help`    | Show this help                                                                            | The command list                                                                                          |
 
 An unknown command gets a short notice and does not reach the AI either. `/new` and `/compact` wait for an in-flight answer on the same number to finish; to switch immediately, `/stop` first, then `/new`.
+
+## Proactive care
+Two capabilities, both scoped to allowlisted conversations:
+
+- **Companionship**: once enabled in settings, she messages you after a quiet stretch — sparse by day, restrained at night (quiet windows and a daily cap, never spammy); your replies warm her up. The fourth `/status` line shows the next outreach estimate; the settings card has a "wake her now" button (spends no daily budget, leaves the cadence untouched).
+- **Reminder relay**: tell her "remind me in five minutes" — when the host's schedule fires, the background reply is forwarded to your phone. Always on, independent of the companionship switch.
+- **Stickers**: drop gif/png/jpg/webp files into `~/.dsh-imessage/stickers/` (up to 40) and restart the host; she picks one when the mood truly calls for it.
 
 ## Troubleshooting
 
@@ -121,7 +132,7 @@ See the log quick-reference table in [AGENTS.md](./AGENTS.md): locate where the 
 | M6    | Media exchange (image inbox HEIC→JPEG · outbound files · quoted replies) | [x] |
 | M7    | Identity context (name · conversation origin)               | [x]    |
 | M8    | Commands (`/new` `/stop` `/compact` `/status` `/help`)      | [x]    |
-| M9    | Companion outreach                                          | [ ]    |
+| M9    | Proactive care (companion / relay / stickers)               | [x]    |
 
 See [PLAN.md](./docs/PLAN.md) (milestone roadmap), [docs/README.md](./docs/README.md) (per-requirement design index: one directory per requirement, each with a `plan.md`), and [ARCHITECTURE.md](./docs/ARCHITECTURE.md) (dsh-im deconstruction reference, confirmed decisions and risk mitigations).
 

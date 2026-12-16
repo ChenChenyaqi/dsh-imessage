@@ -25,6 +25,8 @@ export interface DraftOverrides {
   readonly adding?: AddEntryState;
   /** M7 称呼草稿（键 → 用户输入；未编辑 = undefined 跟随基准）。 */
   readonly peerNames?: PeerNamesDraft;
+  /** M9 主动关怀开关草稿（未编辑 = undefined 跟随基准）。 */
+  readonly companionEnabled?: boolean;
 }
 
 export interface DraftStore {

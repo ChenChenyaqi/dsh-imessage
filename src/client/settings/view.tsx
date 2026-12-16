@@ -3,6 +3,7 @@
 
 import { AllowlistSection } from './allowlist/AllowlistSection';
 import { ChunkedSection } from './chunked/ChunkedSection';
+import { CompanionSection } from './companion/CompanionSection';
 import { ContactsSection } from './contacts/ContactsSection';
 import { LocaleSelect } from './locale/LocaleSelect';
 import { PresetSelect } from './preset/PresetSelect';
@@ -16,6 +17,7 @@ export function SettingsCardView() {
       <AllowlistSection />
       <ContactsSection />
       <ChunkedSection />
+      <CompanionSection />
       <PresetSelect />
       <SaveBar />
     </div>

@@ -14,7 +14,7 @@
 //   state 落盘（cursor/seenIds/binding）——组装正确性的集成证据
 // - Config schema（schemastery）：默认值与非法值拒绝（D9）
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,6 +24,7 @@ import type { ProbeDeps } from '@/core/imessage/env';
 import type { LogSink } from '@/core/log/jsonl';
 import type { Paths } from '@/core/paths';
 import { loadState, saveState } from '@/core/stores/state-store';
+import { loadCompanionState } from '@/core/stores/companion-store';
 import { makeChannelState, recordBinding } from '@/core/types/state';
 import { asSessionId } from '@/core/types/dsh';
 import { Config, inject, name } from '@/host';
@@ -68,6 +69,12 @@ interface EnvOptions {
   };
   /** 覆盖 openDb（模拟 db 打不开的 start-failed 路径；可抛非 Error）。 */
   openDbThrows?: unknown;
+  /** M9 companion 配置块（宽松形状）。 */
+  companion?: Record<string, unknown>;
+  /** M9 companion 排程 fake（不注入 = 真定时器，测试只验 armed 态）。 */
+  setTimer?: (ms: number, fn: () => void) => () => void;
+  /** M9 贴纸目录列举 fake（不注入 = 真读 paths.stickersDir）。 */
+  stickers?: { list(): string[] };
 }
 
 function makeEnv(options: EnvOptions = {}) {
@@ -78,14 +85,19 @@ function makeEnv(options: EnvOptions = {}) {
   const paths: Paths = {
     root,
     stateFile: join(root, 'state.json'),
+    companionStateFile: join(root, 'companion.json'),
     logDir: join(root, 'logs'),
     conversationsDir: join(root, 'conversations'),
+    stickersDir: join(root, 'stickers'),
   };
   const logLines: Array<Record<string, unknown>> = [];
   const sink: LogSink = (line) => logLines.push(JSON.parse(line) as Record<string, unknown>);
   const openDbCalls = { count: 0 };
   let db: DatabaseSync | undefined;
   let nextRowId = 1;
+  // M9 companion fake 排程：key = 递增 id；fire 由测试驱动
+  const timers = new Map<string, { ms: number; fn: () => void }>();
+  let timerSeq = 0;
 
   /** 设置/覆盖初始 contacts（start 前调用；热更测试直接走 updateConfig）。 */
   const setContacts = (contacts: Record<string, string>): void => {
@@ -100,7 +112,10 @@ function makeEnv(options: EnvOptions = {}) {
 
   const start = () =>
     startImessageChannel(
-      options.config ?? { allowlist: ['+8613800000000'], locale: 'zh', intervalMs: 1 },
+      {
+        ...(options.companion === undefined ? {} : { companion: options.companion }),
+        ...(options.config ?? { allowlist: ['+8613800000000'], locale: 'zh', intervalMs: 1 }),
+      },
       {
         services: host.services,
         events: host,
@@ -115,6 +130,16 @@ function makeEnv(options: EnvOptions = {}) {
           return db;
         },
         logSink: sink,
+        ...(options.setTimer === undefined
+          ? {}
+          : {
+              setTimer: (ms: number, fn: () => void) => {
+                const id = `t${(timerSeq += 1)}`;
+                timers.set(id, { ms, fn });
+                return () => timers.delete(id);
+              },
+            }),
+        ...(options.stickers === undefined ? {} : { stickers: options.stickers }),
         // 真 sleep（1ms 宏任务）：no-op sleep 会让空转轮询饿死事件循环，
         // stop() 永远排不上队；1ms 间隔已足够快
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -129,6 +154,8 @@ function makeEnv(options: EnvOptions = {}) {
     openDbCalls,
     start,
     setContacts,
+    /** companion fake 排程表（注入 setTimer 才有内容）。 */
+    timers,
     /** 启动后插一条新消息（首启水位不回放历史——M3 定案）；rowid 自增。 */
     insertAfterStart(text: string, guid: string, handleId = '+8613800000000') {
       if (!db) throw new Error('db not open');
@@ -539,6 +566,8 @@ describe('channel · hot config update', () => {
         paths: {
           root,
           stateFile: join(root, 'state.json'),
+          companionStateFile: join(root, 'companion.json'),
+          stickersDir: join(root, 'stickers'),
           logDir: join(root, 'logs'),
           conversationsDir: join(root, 'conversations'),
         },
@@ -924,4 +953,382 @@ describe('channel · /new /compact through the assembled channel (M8 step C)', (
 
     expect(env.sender.sent[0]?.text.split('\n')[2]).toBe('人设：达菲鱼');
   }, 8000);
+});
+
+// ---------------------------------------------------------------------------
+// M9 · companion（主动关怀装配）
+// ---------------------------------------------------------------------------
+
+describe('channel · M9 companion assembly', () => {
+  function preboundEnv(options: Parameters<typeof makeEnv>[0] = {}) {
+    const env = makeEnv(options);
+    saveState(
+      env.paths.stateFile,
+      recordBinding(makeChannelState(), '+8613800000000', asSessionId('imessage-prebound')),
+    );
+    return env;
+  }
+
+  it('arms per-key timers for bound sessions when enabled', () => {
+    const env = preboundEnv({
+      companion: { enabled: true },
+      setTimer: () => () => undefined,
+    });
+    const channel = env.start();
+
+    expect(channel.status().phase).toBe('running');
+    // armed + state 落盘（nextWakeAt per entry）
+    expect(env.logLines.some((l) => l.event === 'companion.started')).toBe(true);
+    expect(env.logLines.some((l) => l.event === 'companion.armed')).toBe(true);
+    const raw = loadCompanionState(env.paths.companionStateFile) as {
+      conversations: Record<string, { nextWakeAt: number | null }>;
+    };
+    expect(raw.conversations['+8613800000000']?.nextWakeAt).toEqual(expect.any(Number));
+  });
+
+  it('does not arm when disabled (default) and /status shows off', async () => {
+    const env = preboundEnv({ setTimer: () => () => undefined });
+    const channel = env.start();
+
+    await waitFor(() => env.logLines.some((l) => l.event === 'channel.started'), 2000);
+    expect(env.logLines.some((l) => l.event === 'companion.armed')).toBe(false);
+
+    env.insertAfterStart('/status', 's1');
+    await waitFor(() => env.sender.sent.some((c) => c.kind === 'system'), 4000);
+    const receipt = env.sender.sent.find((c) => c.kind === 'system')?.text ?? '';
+    // 关闭 = 不追加（三行回执，M8 形态不变）
+    expect(receipt.split('\n')).toHaveLength(3);
+    await channel.stop();
+  });
+
+  it('wakes on the timer, asks and delivers through the full assembly', async () => {
+    const env = preboundEnv({
+      companion: { enabled: true },
+      setTimer: () => () => undefined,
+    });
+    env.host.scriptReply({ text: '在忙吗' });
+    const channel = env.start();
+
+    await waitFor(() => env.timers.size > 0, 2000);
+    const [firstId, first] = [...env.timers.entries()][0]!;
+    env.timers.delete(firstId);
+    first.fn();
+    // wake → ask（fake host followup）→ deliver（fake sender 拟人直发）
+    await waitFor(() => env.logLines.some((l) => l.event === 'companion.delivered'), 4000);
+    expect(env.sender.sent.some((c) => c.kind === 'text' && c.text === '在忙吗')).toBe(true);
+    // 送达后：counter/pending 落盘 + 重新 arm
+    const raw = loadCompanionState(env.paths.companionStateFile) as {
+      conversations: Record<string, { counters: { day: number }; pendingSince: number | null }>;
+    };
+    expect(raw.conversations['+8613800000000']?.counters.day).toBe(1);
+    expect(raw.conversations['+8613800000000']?.pendingSince).toEqual(expect.any(Number));
+    expect(env.timers.size).toBe(1);
+    await channel.stop();
+  });
+
+  it('notifies user messages (quiet clock) but skips commands', async () => {
+    const env = preboundEnv({ companion: { enabled: true }, setTimer: () => () => undefined });
+    const channel = env.start();
+    env.host.scriptReply({ text: '嗯' });
+
+    env.insertAfterStart('早', 's1');
+    await waitFor(() => env.logLines.some((l) => l.event === 'pipeline.message-done'), 4000);
+    let raw = loadCompanionState(env.paths.companionStateFile) as {
+      conversations: Record<string, { lastUserAt: number | null }>;
+    };
+    expect(raw.conversations['+8613800000000']?.lastUserAt).toEqual(expect.any(Number));
+
+    // 命令（/status）不重置安静钟：lastUserAt 不变
+    const before = raw.conversations['+8613800000000']!.lastUserAt;
+    env.insertAfterStart('/status', 's2');
+    await waitFor(() => env.sender.sent.filter((c) => c.kind === 'system').length > 0, 4000);
+    raw = loadCompanionState(env.paths.companionStateFile) as typeof raw;
+    expect(raw.conversations['+8613800000000']?.lastUserAt).toBe(before);
+    await channel.stop();
+  });
+
+  it('hot-updates the companion config block without restart', async () => {
+    const env = preboundEnv({ setTimer: () => () => undefined });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'channel.started'), 2000);
+
+    channel.updateConfig({ companion: { enabled: true } });
+    expect(env.logLines.some((l) => l.event === 'companion.config-updated')).toBe(true);
+    expect(env.logLines.some((l) => l.event === 'companion.armed')).toBe(true);
+
+    channel.updateConfig({ companion: { enabled: false } });
+    // disarm：无新 armed（第二次 config-updated 后 timer 已清）
+    expect(env.timers.size).toBe(0);
+    await channel.stop();
+  });
+
+  it('stops the controller with the channel (companion.stopped)', async () => {
+    const env = preboundEnv({ companion: { enabled: true }, setTimer: () => () => undefined });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'companion.armed'), 2000);
+
+    await channel.stop();
+    expect(env.logLines.some((l) => l.event === 'companion.stopped')).toBe(true);
+    expect(env.timers.size).toBe(0);
+  });
+
+  it('shows the next-wake estimate on /status when enabled', async () => {
+    const env = preboundEnv({
+      companion: { enabled: true },
+      setTimer: () => () => undefined,
+    });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'companion.armed'), 2000);
+
+    env.insertAfterStart('/status', 's1');
+    await waitFor(() => env.sender.sent.some((c) => c.kind === 'system'), 4000);
+    const receipt = env.sender.sent.find((c) => c.kind === 'system')?.text ?? '';
+    // 45–150min 区间（fake 随机默认）→ 分钟或小时档，格式粗断言
+    expect(receipt.split('\n')[3]).toMatch(/^主动：开（下次约 \d+ (分钟|小时) 后）$/);
+    await channel.stop();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M9 relay：宿主 schedule 后台轮次 → 绑定会话中继（Step C）
+// ---------------------------------------------------------------------------
+
+describe('channel · M9 relay assembly', () => {
+  /** 与 companion 用例同款预绑定（sessionId → key 反查成立）。 */
+  function preboundEnv(options: Parameters<typeof makeEnv>[0] = {}) {
+    const env = makeEnv(options);
+    saveState(
+      env.paths.stateFile,
+      recordBinding(makeChannelState(), '+8613800000000', asSessionId('imessage-prebound')),
+    );
+    return env;
+  }
+
+  /** 广播一轮宿主 schedule 注入的后台 turn（真宿主序列的窄化复刻）。 */
+  function emitScheduleTurn(
+    env: ReturnType<typeof makeEnv>,
+    sessionId: string,
+    text: string,
+    options?: { userKind?: string },
+  ): void {
+    env.host.emitSessionEvent('turn/start', { turn: 1 }, sessionId);
+    env.host.emitSessionEvent(
+      'user/message',
+      {
+        id: 'schedule-msg',
+        role: 'user',
+        content: [{ type: 'text', text: 'reminder' }],
+        source: { kind: options?.userKind ?? 'schedule' },
+      },
+      sessionId,
+    );
+    env.host.emitSessionEvent(
+      'assistant/message',
+      { turn: 1, step: 1, message: { content: [{ type: 'text', text }] } },
+      sessionId,
+    );
+    env.host.emitSessionEvent('turn/end', { turn: 1, reason: { kind: 'completed' } }, sessionId);
+  }
+
+  it('installs relay.started with the channel (no companion switch required)', async () => {
+    const env = preboundEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.started'), 2000);
+    await channel.stop();
+  });
+
+  it('delivers a schedule-injected turn through the humanized sender', async () => {
+    const env = preboundEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.started'), 2000);
+
+    emitScheduleTurn(env, 'imessage-prebound', '记得取快递');
+    await waitFor(() => env.sender.sent.some((c) => c.kind === 'text'), 4000);
+    // delivered 日志在交付 promise 的 .then 收口里，比 sender.push 晚一拍
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.delivered'), 4000);
+
+    expect(env.sender.sent).toContainEqual(
+      expect.objectContaining({ kind: 'text', text: '记得取快递' }),
+    );
+    expect(env.logLines).toContainEqual(
+      expect.objectContaining({
+        event: 'relay.delivered',
+        key: '+8613800000000',
+        chars: 5, // 记得取快递 = 5 字
+      }),
+    );
+    await channel.stop();
+  });
+
+  it('never relays channel-initiated turns (double-send guard, full host sequence)', async () => {
+    const env = preboundEnv();
+    env.host.scriptReply({ text: '正常回复' });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.started'), 2000);
+
+    // 真宿主 ask 序列含 user/message（fake 默认不发射，手动补齐）：首条
+    // kind='user'（DshPort.followup 恒定）→ foreground，绝不中继
+    env.host.emitSessionEvent('turn/start', { turn: 1 }, 'imessage-prebound');
+    env.host.emitSessionEvent(
+      'user/message',
+      { content: [{ type: 'text', text: '在吗' }], source: { kind: 'user' } },
+      'imessage-prebound',
+    );
+    env.host.emitSessionEvent(
+      'assistant/message',
+      { turn: 1, step: 1, message: { content: [{ type: 'text', text: '正常回复' }] } },
+      'imessage-prebound',
+    );
+    env.host.emitSessionEvent(
+      'turn/end',
+      { turn: 1, reason: { kind: 'completed' } },
+      'imessage-prebound',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(env.logLines.some((l) => l.event === 'relay.delivered')).toBe(false);
+    expect(env.sender.sent.filter((c) => c.kind === 'text')).toEqual([]);
+    await channel.stop();
+  });
+
+  it('drops turns whose session lost the binding (relay.failed unbound)', async () => {
+    const env = preboundEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.started'), 2000);
+
+    emitScheduleTurn(env, 'imessage-orphan', '没绑定的提醒');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(env.logLines).toContainEqual(
+      expect.objectContaining({
+        event: 'relay.failed',
+        sessionId: 'imessage-orphan',
+        stage: 'unbound',
+      }),
+    );
+    expect(env.sender.sent).toEqual([]);
+    await channel.stop();
+  });
+
+  it('uninstalls the relay listener on channel stop', async () => {
+    const env = preboundEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.started'), 2000);
+    await channel.stop();
+
+    emitScheduleTurn(env, 'imessage-prebound', '停机后的提醒');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(env.sender.sent).toEqual([]);
+  });
+
+  it('never writes relayed text into the log (privacy)', async () => {
+    const env = preboundEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.started'), 2000);
+
+    emitScheduleTurn(env, 'imessage-prebound', '私密提醒内容');
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.delivered'), 4000);
+
+    const dump = JSON.stringify(env.logLines);
+    expect(dump).not.toContain('私密提醒内容');
+    await channel.stop();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M9 贴纸集：目录 → guidance → M7 管道注册（Step D，分叉⑥α）
+// ---------------------------------------------------------------------------
+
+describe('channel · M9 sticker assembly', () => {
+  /** 与 companion/relay 用例同款预绑定。 */
+  function preboundEnv(options: Parameters<typeof makeEnv>[0] = {}) {
+    const env = makeEnv(options);
+    saveState(
+      env.paths.stateFile,
+      recordBinding(makeChannelState(), '+8613800000000', asSessionId('imessage-prebound')),
+    );
+    return env;
+  }
+
+  function assemblyOf(
+    sessionId: string,
+  ): Parameters<ReturnType<typeof makeEnv>['host']['systemPromptFake']['resolve']>[0] {
+    return { agent: { session: { id: sessionId } } } as never;
+  }
+
+  it('publishes sticker guidance for bound sessions when the directory has files', async () => {
+    const env = preboundEnv({ stickers: { list: () => ['cat.gif', 'dog.png'] } });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'sticker.published'), 2000);
+
+    expect(env.logLines).toContainEqual(
+      expect.objectContaining({
+        event: 'sticker.published',
+        sessionId: 'imessage-prebound',
+        count: 2,
+      }),
+    );
+    // guidance 真进了 prompt 管道（M7 同款验收法：resolve 组装现场）
+    const text = env.host.systemPromptFake.resolve(assemblyOf('imessage-prebound'));
+    expect(text).toContain('cat.gif');
+    expect(text).toContain(env.paths.stickersDir);
+    await channel.stop();
+  });
+
+  it('publishes nothing when the directory is empty (feature absent, no log)', async () => {
+    const env = preboundEnv({ stickers: { list: () => [] } });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'channel.started'), 2000);
+
+    expect(env.logLines.some((l) => l.event === 'sticker.published')).toBe(false);
+    // peer note 仍在（M7 正常），但贴纸段不得出现
+    const text = env.host.systemPromptFake.resolve(assemblyOf('imessage-prebound'));
+    expect(text).not.toContain('表情包');
+    await channel.stop();
+  });
+
+  it('default binding reads the real stickers directory under the data root', async () => {
+    // 不注入 stickers：默认 readdirSync(paths.stickersDir)——临时数据根里放一个文件
+    const env = preboundEnv();
+    mkdirSync(env.paths.stickersDir, { recursive: true });
+    writeFileSync(join(env.paths.stickersDir, 'wave.gif'), 'fake-bytes');
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'sticker.published'), 2000);
+
+    expect(env.logLines).toContainEqual(
+      expect.objectContaining({ event: 'sticker.published', count: 1 }),
+    );
+    await channel.stop();
+  });
+
+  it('unregisters the sticker context on stop', async () => {
+    const env = preboundEnv({ stickers: { list: () => ['cat.gif'] } });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'sticker.published'), 2000);
+    await channel.stop();
+
+    expect(env.host.systemPromptFake.disposed).toContain('dsh-imessage:stickers');
+  });
+
+  it('publishes for a newly bound session (first binding)', async () => {
+    const env = preboundEnv({
+      stickers: { list: () => ['cat.gif'] },
+      config: { allowlist: ['+8613800000000', '+8613900000000'], locale: 'zh', intervalMs: 1 },
+    });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'channel.started'), 2000);
+
+    // 新号码首条消息建会话 → 新绑定也拿到贴纸 guidance
+    env.host.scriptReply({ text: '嗯' });
+    env.insertAfterStart('在吗', 'STICK-1', '+8613900000000');
+    await waitFor(
+      () =>
+        env.logLines.some(
+          (l) => l.event === 'sticker.published' && l.sessionId !== 'imessage-prebound',
+        ),
+      8000,
+    );
+    await channel.stop();
+  });
 });

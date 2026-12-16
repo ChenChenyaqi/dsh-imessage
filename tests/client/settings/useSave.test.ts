@@ -97,7 +97,7 @@ describe('useSave · canSave derivation', () => {
 });
 
 describe('useSave · atomic full-overwrite save', () => {
-  it('writes all seven ops in one mutation when every field is dirty', async () => {
+  it('writes all eight ops in one mutation when every field is dirty', async () => {
     const mutate = vi.fn((_ops: unknown) => Promise.resolve(true) as Promise<boolean>);
     const { rendered } = mount({
       saved: { locale: 'zh', allowlist: [], agentPreset: '' },
@@ -125,6 +125,7 @@ describe('useSave · atomic full-overwrite save', () => {
       { op: 'set', path: ['delayFactor'], value: 2 },
       { op: 'set', path: ['agentPreset'], value: 'ptc' },
       { op: 'set', path: ['contacts'], value: {} },
+      { op: 'set', path: ['companion'], value: { enabled: false } },
     ]);
   });
 
@@ -147,6 +148,7 @@ describe('useSave · atomic full-overwrite save', () => {
       'maxChunks',
       'delayFactor',
       'contacts',
+      'companion',
     ]);
   });
 
