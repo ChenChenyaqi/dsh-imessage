@@ -58,6 +58,18 @@ export type HostSessionEvent =
       readonly data: { readonly turn: number; readonly reason: HostTurnEndReason };
     }
   | {
+      /** 首条 user/message 的 source.kind 判别后台轮次（M9 relay，分叉⑤α）。
+       * data 即消息本体（源码事实：adoptSessionEvent 对 user/message 整体
+       * deepFreeze，其余事件冻结 data.message）。字段宽松防御：事件可能
+       * 来自未知的宿主版本。 */
+      readonly type: 'user/message';
+      readonly seq: number;
+      readonly data: {
+        readonly source?: { readonly kind?: string };
+        readonly content?: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
+      };
+    }
+  | {
       readonly type: 'assistant/message';
       readonly seq: number;
       readonly data: {

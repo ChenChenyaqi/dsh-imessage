@@ -1083,3 +1083,150 @@ describe('channel · M9 companion assembly', () => {
     await channel.stop();
   });
 });
+
+// ---------------------------------------------------------------------------
+// M9 relay：宿主 schedule 后台轮次 → 绑定会话中继（Step C）
+// ---------------------------------------------------------------------------
+
+describe('channel · M9 relay assembly', () => {
+  /** 与 companion 用例同款预绑定（sessionId → key 反查成立）。 */
+  function preboundEnv(options: Parameters<typeof makeEnv>[0] = {}) {
+    const env = makeEnv(options);
+    saveState(
+      env.paths.stateFile,
+      recordBinding(makeChannelState(), '+8613800000000', asSessionId('imessage-prebound')),
+    );
+    return env;
+  }
+
+  /** 广播一轮宿主 schedule 注入的后台 turn（真宿主序列的窄化复刻）。 */
+  function emitScheduleTurn(
+    env: ReturnType<typeof makeEnv>,
+    sessionId: string,
+    text: string,
+    options?: { userKind?: string },
+  ): void {
+    env.host.emitSessionEvent('turn/start', { turn: 1 }, sessionId);
+    env.host.emitSessionEvent(
+      'user/message',
+      {
+        id: 'schedule-msg',
+        role: 'user',
+        content: [{ type: 'text', text: 'reminder' }],
+        source: { kind: options?.userKind ?? 'schedule' },
+      },
+      sessionId,
+    );
+    env.host.emitSessionEvent(
+      'assistant/message',
+      { turn: 1, step: 1, message: { content: [{ type: 'text', text }] } },
+      sessionId,
+    );
+    env.host.emitSessionEvent('turn/end', { turn: 1, reason: { kind: 'completed' } }, sessionId);
+  }
+
+  it('installs relay.started with the channel (no companion switch required)', async () => {
+    const env = preboundEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.started'), 2000);
+    await channel.stop();
+  });
+
+  it('delivers a schedule-injected turn through the humanized sender', async () => {
+    const env = preboundEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.started'), 2000);
+
+    emitScheduleTurn(env, 'imessage-prebound', '记得取快递');
+    await waitFor(() => env.sender.sent.some((c) => c.kind === 'text'), 4000);
+    // delivered 日志在交付 promise 的 .then 收口里，比 sender.push 晚一拍
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.delivered'), 4000);
+
+    expect(env.sender.sent).toContainEqual(
+      expect.objectContaining({ kind: 'text', text: '记得取快递' }),
+    );
+    expect(env.logLines).toContainEqual(
+      expect.objectContaining({
+        event: 'relay.delivered',
+        key: '+8613800000000',
+        chars: 5, // 记得取快递 = 5 字
+      }),
+    );
+    await channel.stop();
+  });
+
+  it('never relays channel-initiated turns (double-send guard, full host sequence)', async () => {
+    const env = preboundEnv();
+    env.host.scriptReply({ text: '正常回复' });
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.started'), 2000);
+
+    // 真宿主 ask 序列含 user/message（fake 默认不发射，手动补齐）：首条
+    // kind='user'（DshPort.followup 恒定）→ foreground，绝不中继
+    env.host.emitSessionEvent('turn/start', { turn: 1 }, 'imessage-prebound');
+    env.host.emitSessionEvent(
+      'user/message',
+      { content: [{ type: 'text', text: '在吗' }], source: { kind: 'user' } },
+      'imessage-prebound',
+    );
+    env.host.emitSessionEvent(
+      'assistant/message',
+      { turn: 1, step: 1, message: { content: [{ type: 'text', text: '正常回复' }] } },
+      'imessage-prebound',
+    );
+    env.host.emitSessionEvent(
+      'turn/end',
+      { turn: 1, reason: { kind: 'completed' } },
+      'imessage-prebound',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(env.logLines.some((l) => l.event === 'relay.delivered')).toBe(false);
+    expect(env.sender.sent.filter((c) => c.kind === 'text')).toEqual([]);
+    await channel.stop();
+  });
+
+  it('drops turns whose session lost the binding (relay.failed unbound)', async () => {
+    const env = preboundEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.started'), 2000);
+
+    emitScheduleTurn(env, 'imessage-orphan', '没绑定的提醒');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(env.logLines).toContainEqual(
+      expect.objectContaining({
+        event: 'relay.failed',
+        sessionId: 'imessage-orphan',
+        stage: 'unbound',
+      }),
+    );
+    expect(env.sender.sent).toEqual([]);
+    await channel.stop();
+  });
+
+  it('uninstalls the relay listener on channel stop', async () => {
+    const env = preboundEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.started'), 2000);
+    await channel.stop();
+
+    emitScheduleTurn(env, 'imessage-prebound', '停机后的提醒');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(env.sender.sent).toEqual([]);
+  });
+
+  it('never writes relayed text into the log (privacy)', async () => {
+    const env = preboundEnv();
+    const channel = env.start();
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.started'), 2000);
+
+    emitScheduleTurn(env, 'imessage-prebound', '私密提醒内容');
+    await waitFor(() => env.logLines.some((l) => l.event === 'relay.delivered'), 4000);
+
+    const dump = JSON.stringify(env.logLines);
+    expect(dump).not.toContain('私密提醒内容');
+    await channel.stop();
+  });
+});

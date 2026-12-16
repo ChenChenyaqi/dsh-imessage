@@ -43,6 +43,7 @@ import { buildPeerNote } from '@/core/identity/peer-note';
 import { PeerRegistry } from '@/core/identity/peer-registry';
 import { asSessionId } from '@/core/types/dsh';
 import { installPeerContext } from '@/host/peer-context';
+import { installRelay } from '@/host/relay';
 import type { EnvProbe } from '@/core/imessage/env';
 import { makeDshPort } from '@/host/dsh-port';
 import type { DshEventSource, DshPortServices } from '@/host/dsh-port';
@@ -446,24 +447,22 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
     }
     return chunks.join('');
   };
-  // deliver 闭包：拟人分段（replyStyle 热更同源）+ 附件交付（M6.2
-  // at-most-once 同款语义；与 pipeline 交付段同构，Step C relay 复用时再抽公共）
-  const companionDeliver = async (
+  // 公共交付：非用户发起轮次的发送段（companion wake 与 relay 共用，
+  // plan「共享拟人发送 + 附件交付底层」）：拟人分段 → take 附件 → 外发。
+  // 错误语义归调用方（companion 交 controller 重排，relay 只记日志）
+  const deliverProactiveText = async (
     key: string,
-    // wake 开始时的绑定快照：仅作签名记录，交付以当前绑定为准（rebind 轮次
-    // 的附件跟新会话走——与 pipeline 用 routed.sessionId 收口同构）
-    _sessionId: string,
     text: string,
-    signal: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<void> => {
     await sendHumanized(sender, key, text, {
-      signal,
       // env.sleep 可选：不注入时用 humanize 内置默认（同 pipeline 注入纪律）
+      ...(signal === undefined ? {} : { signal }),
       ...(env.sleep === undefined ? {} : { deps: { sleep: env.sleep } }),
       style: live.style,
     });
-    // take 用交付时刻的当前绑定：wake 期间绑定可能被 /new 重绑（归档旧会话
-    // 开新会话），附件跟当前会话走（与 pipeline 同构；快照 sessionId 仅作记录）
+    // take 用交付时刻的当前绑定：wake/relay 期间绑定可能被 /new 重绑（归档
+    // 旧会话开新会话），附件跟当前会话走（与 pipeline 同构）
     const routed = await router.route(key);
     const artifacts = collector.take(routed.sessionId);
     if (artifacts.length > 0) {
@@ -504,6 +503,17 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
       }
     }
   };
+  // companion deliver 闭包：controller 签名（快照 sessionId 仅作记录，
+  // 交付以当前绑定为准）
+  const companionDeliver = (
+    key: string,
+    _sessionId: string,
+    text: string,
+    signal: AbortSignal,
+  ): Promise<void> => deliverProactiveText(key, text, signal);
+  // relay 交付：不带 signal（stop 只卸监听，在途交付发完为止）
+  const relayDeliver = (key: string, text: string): Promise<void> =>
+    deliverProactiveText(key, text);
   const controller = createCompanionController({
     config: config.companion,
     loadState: () => loadCompanionState(paths.companionStateFile),
@@ -584,6 +594,16 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
   const uninstallPeerContext = installPeerContext(env.services.systemPrompt, peers);
   peerActive.current = true;
   republishPeers();
+  // M9 relay：宿主 schedule 后台轮次中继（判别/翻译见 host/relay.ts；
+  // 交付与 companion 共用 deliverProactiveText——「非用户发起轮次」同底座）。
+  // 恒装无开关：用户显式要的提醒到点必达（分叉①C 定案，不受 companion
+  // enabled 影响）
+  const uninstallRelay = installRelay({
+    events: env.events,
+    conversationKeyOf: (sessionId) => router.conversationKeyOf(sessionId),
+    deliver: relayDeliver,
+    log,
+  });
   const run = runPipeline(deps, {
     signal: channelAbort.signal,
     intervalMs: config.intervalMs,
@@ -642,6 +662,7 @@ export function startImessageChannel(config: ChannelConfig, env: ChannelEnv): Ch
     controller.stop();
     uninstallDeliverTool();
     uninstallPeerContext();
+    uninstallRelay();
     channelAbort.abort();
     try {
       await settled;

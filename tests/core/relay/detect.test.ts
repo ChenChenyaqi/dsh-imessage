@@ -169,6 +169,24 @@ describe('createRelayDetector (single session stream)', () => {
     expect(detector.onEvent(turnEnd(10), S)).toEqual({ kind: 'relay', text: '头条\n尾部' });
   });
 
+  it('a stale turn/end with a mismatched number does not settle the in-flight turn', () => {
+    // Step C 装配层实测暴露的缺口：turn 2 在途时收到 turn 1 的迟到收口
+    // ——不得结算（真正的 turn 2 end 还在后面）
+    const detector = createRelayDetector();
+    detector.onEvent(turn(2), S);
+    detector.onEvent(userMessage('schedule', 2), S);
+    detector.onEvent(
+      {
+        type: 'assistant/message',
+        message: { source: { kind: 'model' }, content: [{ type: 'text', text: '在途' }] },
+      },
+      S,
+    );
+    expect(detector.onEvent(turnEnd(1), S)).toEqual({ kind: 'none' });
+    // 真 end 正常结算
+    expect(detector.onEvent(turnEnd(2), S)).toEqual({ kind: 'relay', text: '在途' });
+  });
+
   it('missing turn numbers are tolerated (matched loosely, still guarded by turn/start)', () => {
     // 宿主事件带不带 turn 号由装配层保证；状态机对缺号事件挂在最近 open turn 上
     const detector = createRelayDetector();

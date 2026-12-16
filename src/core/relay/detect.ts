@@ -101,6 +101,11 @@ export function createRelayDetector(): {
       return { kind: 'none' };
     }
     if (event.type === 'turn/end') {
+      // 迟到收口（双方都有号且不匹配，如 turn 2 在途中收到 turn 1 的 end）：
+      // 不结算也不逐出；缺号事件维持宽松匹配（旧语义，挂最近 open turn）
+      if (event.turn !== undefined && entry.turn !== undefined && event.turn !== entry.turn) {
+        return { kind: 'none' };
+      }
       entries.delete(sessionId);
       if (entry.background !== true) return { kind: 'foreground' };
       const text = entry.text.trim();

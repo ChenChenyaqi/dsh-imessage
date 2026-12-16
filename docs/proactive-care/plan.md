@@ -260,8 +260,25 @@ timer/mood/counters/安静钟）——B 的冷落不该影响 A 的节奏；绑�
   - i18n zh/en 词条 + `duration.minutes/hours` 相对时长格式化
   - check 绿（75 文件 / 967 测试）；分支覆盖 95.94%（基线 93%）；
     KNOWN_SKIP 增 3 条（默认 node setTimeout / 防御可选链）
-- **Step C relay 上线**：`host/relay.ts` 装配 + SKIP 静默 + 附件 take +
-  失败只记日志。
+- **Step C relay 上线 ✅（2026-12-16，TDD）**：
+  - `host/relay.ts` installRelay：宿主 session/event 订阅 → 事件形状
+    翻译（user/message 的 data 即消息本体；assistant/message 的
+    data.message——`dsh-api.ts` 补 user/message 精确分支；窄化失败沿
+    dsh-port 流收口同款显式宽转）→ core detect 判别 → 交付
+  - 交付与 companion 共底座：channel 抽 `deliverProactiveText`
+    （拟人分段 + route + collector take + outbound 附件，rebind 安全）；
+    companion 传 controller 的 AbortSignal，relay 不传（stop 只卸监听，
+    在途交付发完为止——提醒被「正在关插件」掐断没有产品价值）
+  - 恒装无开关（分叉①C：用户显式要的提醒到点必达，不受 companion
+    enabled 影响）；foreground 轮次（DshPort.ask，kind='user'）绝不
+    中继（防双发，channel 级集成用例含完整宿主事件序列）
+  - 装配层实测暴露并修复 core detect 缺口：**迟到 turn/end（turn 号
+    不匹配）不再误结算在途轮次**（缺号事件维持宽松匹配旧语义）
+  - 失败收敛：无绑定 `relay.failed{stage:'unbound'}`（迟到投递无处
+    可去）、交付失败 `relay.failed{stage:'deliver',error}`（at-most-once
+    不重试，文本留在宿主 session）；SKIP/空文本 `relay.silent`
+  - check 绿（76 文件 / 1003 测试；relay 单测 12 + channel 集成 6 +
+    detect 补 1）；分支覆盖 95.92%
 - **Step D 贴纸（可裁剪）+ 文档**：贴纸目录 + guidance + M7 管道注册；
   README「主动关怀」段、AGENTS 排查表（`/stop` 与 relay 交互行）、
   PLAN / docs README 索引；真机验收。
